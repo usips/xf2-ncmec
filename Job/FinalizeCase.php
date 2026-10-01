@@ -4,6 +4,7 @@ namespace USIPS\NCMEC\Job;
 
 use XF\Job\AbstractJob;
 use XF\Job\JobResult;
+use USIPS\NCMEC\RecoveryDisposition;
 
 class FinalizeCase extends AbstractJob
 {
@@ -31,6 +32,23 @@ class FinalizeCase extends AbstractJob
     ];
 
     public function run($maxRunTime)
+    {
+        $caseId = (int)$this->data['case_id'];
+        if (!RecoveryDisposition::lock($this->app, $caseId))
+        {
+            return $this->resume();
+        }
+        try
+        {
+            return $this->runLocked($maxRunTime);
+        }
+        finally
+        {
+            RecoveryDisposition::unlock($this->app, $caseId);
+        }
+    }
+
+    protected function runLocked($maxRunTime)
     {
         $startTime = microtime(true);
 
@@ -90,6 +108,7 @@ class FinalizeCase extends AbstractJob
 
             $openedReports = $this->app->finder('USIPS\NCMEC:Report')
                 ->where('case_id', $case->case_id)
+                ->where('superseded_by_report_id', null)
                 ->where('ncmec_report_id', '>', 0)
                 ->fetch();
 
@@ -165,6 +184,14 @@ class FinalizeCase extends AbstractJob
             }
             else
             {
+                $replacement = $this->app->db()->fetchOne('SELECT active.report_id FROM xf_usips_ncmec_report AS active
+                    INNER JOIN xf_usips_ncmec_report AS old ON old.superseded_by_report_id = active.report_id
+                    WHERE active.case_id = ? AND active.superseded_by_report_id IS NULL LIMIT 1', $case->case_id);
+                if ($replacement)
+                {
+                    \XF::logError("NCMEC Case #{$case->case_id}: replacement report #{$replacement} did not open remotely. Retained finalized state and all evidence; resume after resolving the API error.");
+                    return $this->complete();
+                }
                 // All reports failed, reset case to allow resubmission
                 $case->finalized_on = null;
                 $case->submitted_on = null;
@@ -621,6 +648,13 @@ class FinalizeCase extends AbstractJob
 
         foreach ($failedReports as $report)
         {
+            // A reviewed replacement remains part of the attempt history even
+            // when opening it failed. It can be resumed on the next run.
+            if ($this->app->db()->fetchOne('SELECT report_id FROM xf_usips_ncmec_report
+                WHERE superseded_by_report_id = ? LIMIT 1', $report->report_id))
+            {
+                continue;
+            }
             \XF::logError("NCMEC: Deleting failed report #{$report->report_id} for Case #{$case->case_id}, User #{$report->subject_user_id}");
             $report->delete();
         }

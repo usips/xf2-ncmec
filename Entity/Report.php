@@ -19,6 +19,7 @@ use XF\Mvc\Entity\Structure;
  * @property array|null $subject_user_ids - Immutable subjects captured before opening the report
  * @property int $submitted_on
  * @property bool $files_verified - Successful finish response confirmed the complete local file list
+ * @property int|null $superseded_by_report_id - Replacement attempt for a reviewed expired report
  *
  * RELATIONS
  * @property-read \USIPS\NCMEC\Entity\CaseFile $Case
@@ -56,6 +57,7 @@ class Report extends Entity
             'subject_user_ids' => ['type' => self::JSON_ARRAY, 'nullable' => true, 'default' => null],
             'submitted_on' => ['type' => self::UINT, 'nullable' => true, 'default' => null],
             'files_verified' => ['type' => self::BOOL, 'default' => false],
+            'superseded_by_report_id' => ['type' => self::UINT, 'nullable' => true, 'default' => null],
         ];
         $structure->relations = [
             'Case' => [

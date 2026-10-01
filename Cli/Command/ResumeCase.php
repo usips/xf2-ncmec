@@ -7,6 +7,7 @@ use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
+use USIPS\NCMEC\RecoveryDisposition;
 
 /**
  * Resume an NCMEC case whose submission was interrupted (e.g. the browser was
@@ -50,6 +51,7 @@ class ResumeCase extends Command
             ->addArgument('case-id', InputArgument::OPTIONAL, 'Case ID to resume')
             ->addOption('all', null, InputOption::VALUE_NONE, 'Resume every interrupted case (finalized_on set, submitted_on empty)')
             ->addOption('execute', null, InputOption::VALUE_NONE, 'Actually run the resume. Without this flag the command only analyses and reports the gap (dry run).')
+            ->addOption('cleanup-only', null, InputOption::VALUE_NONE, 'Resume guarded local cleanup for one already submitted case after its report file list is verified. Does not submit or finish reports.')
             ->addOption('force-unfinalized', null, InputOption::VALUE_NONE, 'Allow an explicit case ID that is NOT finalized. This FINALIZES it (bans subjects, files reports, deletes content), after the same validation as the admin finalize flow. Only when the admin flow cannot be used.');
     }
 
@@ -71,6 +73,7 @@ class ResumeCase extends Command
         $all    = $input->getOption('all');
         $exec   = $input->getOption('execute');
         $force  = $input->getOption('force-unfinalized');
+        $cleanupOnly = $input->getOption('cleanup-only');
 
         if (!$caseId && !$all)
         {
@@ -81,6 +84,11 @@ class ResumeCase extends Command
         if ($force && ($all || !$caseId))
         {
             $output->writeln('<error>--force-unfinalized requires one explicit case ID and cannot be combined with --all.</error>');
+            return 1;
+        }
+        if ($cleanupOnly && ($all || !$caseId || $force))
+        {
+            $output->writeln('<error>--cleanup-only requires one explicit submitted case ID and cannot be combined with --all or --force-unfinalized.</error>');
             return 1;
         }
 
@@ -112,7 +120,7 @@ class ResumeCase extends Command
         $anyRefused = false;
         foreach ($cases as $case)
         {
-            $outcome = $this->handleCase($app, $case, $exec, $force, $output);
+            $outcome = $this->handleCase($app, $case, $exec, $force, $cleanupOnly, $output);
             if ($outcome === 'work')
             {
                 $anyWork = true;
@@ -126,7 +134,9 @@ class ResumeCase extends Command
         if (!$exec && $anyWork)
         {
             $output->writeln('');
-            $output->writeln('<comment>Dry run only. Re-run with --execute to file the missing report(s) and mark the case submitted.</comment>');
+            $output->writeln($cleanupOnly
+                ? '<comment>Dry run only. Re-run with --execute to perform guarded local cleanup.</comment>'
+                : '<comment>Dry run only. Re-run with --execute to file the missing report(s) and mark the case submitted.</comment>');
         }
 
         return $anyRefused ? 1 : 0;
@@ -135,7 +145,8 @@ class ResumeCase extends Command
     /**
      * @return string 'none' (nothing to do), 'refused', or 'work'
      */
-    protected function handleCase(\XF\App $app, \USIPS\NCMEC\Entity\CaseFile $case, bool $exec, bool $force, OutputInterface $output): string
+    protected function handleCase(\XF\App $app, \USIPS\NCMEC\Entity\CaseFile $case, bool $exec, bool $force,
+        bool $cleanupOnly, OutputInterface $output): string
     {
         $output->writeln('');
         $output->writeln(sprintf('=== Case #%d: %s ===', $case->case_id, $case->title));
@@ -145,10 +156,15 @@ class ResumeCase extends Command
             $case->submitted_on ? date('Y-m-d H:i:s', $case->submitted_on) : 'NO'
         ));
 
-        if ($case->submitted_on)
+        if ($case->submitted_on && !$cleanupOnly)
         {
-            $output->writeln('  <info>Already submitted; nothing to resume.</info>');
+            $output->writeln('  <info>Already submitted. Use --cleanup-only to resume local cleanup after verifying the report file list.</info>');
             return 'none';
+        }
+        if ($cleanupOnly && (!$case->submitted_on || !$case->finalized_on))
+        {
+            $output->writeln('  <error>--cleanup-only requires an already finalized and submitted case.</error>');
+            return 'refused';
         }
 
         if (!$case->finalized_on)
@@ -191,7 +207,8 @@ class ResumeCase extends Command
         }
 
         $reports = [];
-        foreach ($app->finder('USIPS\NCMEC:Report')->where('case_id', $case->case_id)->fetch() as $r)
+        foreach ($app->finder('USIPS\NCMEC:Report')->where('case_id', $case->case_id)
+            ->where('superseded_by_report_id', null)->fetch() as $r)
         {
             $reports[$r->subject_user_id] = $r;
         }
@@ -221,7 +238,7 @@ class ResumeCase extends Command
 
             if (!$isSingleReport)
             {
-                $state .= sprintf('; %d evidence file(s) not yet sent',
+                $state .= sprintf('; %d evidence file(s) retained locally',
                     $this->countOutstandingEvidence($db, $case->case_id, (int) $s['user_id']));
             }
 
@@ -231,11 +248,29 @@ class ResumeCase extends Command
 
         if ($isSingleReport)
         {
-            $output->writeln(sprintf('  %d evidence file(s) not yet sent.',
+            $output->writeln(sprintf('  %d evidence file(s) retained locally.',
                 $this->countOutstandingEvidence($db, $case->case_id, null)));
         }
 
-        if (!$missing)
+        if ($cleanupOnly && $missing)
+        {
+            $output->writeln('  <error>A current subject has no finished active report; cleanup-only is refused.</error>');
+            return 'refused';
+        }
+        if ($cleanupOnly)
+        {
+            try
+            {
+                $this->cleanupUserIds($app, (int)$case->case_id, false);
+            }
+            catch (\Throwable $e)
+            {
+                $output->writeln('  <error>Cleanup-only refused: ' . htmlspecialchars($e->getMessage(), ENT_QUOTES) . '</error>');
+                return 'refused';
+            }
+            $output->writeln('  <info>Cleanup-only: each source still requires persisted file verification, its exact receipt/export snapshot and current hold checks.</info>');
+        }
+        elseif (!$missing)
         {
             $output->writeln('  <info>All subjects have finished reports; only the case-level submitted flag is pending. --execute will stamp it.</info>');
         }
@@ -278,7 +313,14 @@ class ResumeCase extends Command
             return 'refused';
         }
 
-        if (!$job)
+        if ($cleanupOnly)
+        {
+            if (!$this->prepareCleanupJob($app, (int)$case->case_id, $output))
+            {
+                return 'refused';
+            }
+        }
+        elseif (!$job)
         {
             $jobManager->enqueueUnique($uniqueId, 'USIPS\NCMEC:FinalizeCase', ['case_id' => $case->case_id]);
         }
@@ -303,8 +345,10 @@ class ResumeCase extends Command
         $fresh = $app->em()->find('USIPS\NCMEC:CaseFile', $case->case_id);
         if ($fresh && $fresh->submitted_on)
         {
-            $output->writeln(sprintf('  <info>DONE: case #%d submitted at %s.</info>',
-                $case->case_id, date('Y-m-d H:i:s', $fresh->submitted_on)));
+            $output->writeln($cleanupOnly
+                ? sprintf('  <info>Cleanup scan complete for case #%d. Evidence requiring another hold or an exact source snapshot remains retained.</info>', $case->case_id)
+                : sprintf('  <info>DONE: case #%d submitted at %s.</info>',
+                    $case->case_id, date('Y-m-d H:i:s', $fresh->submitted_on)));
         }
         else
         {
@@ -324,7 +368,7 @@ class ResumeCase extends Command
             return sprintf('unexpected job class %s', $job['execute_class']);
         }
 
-        $data = @unserialize($job['execute_data']);
+        $data = @unserialize($job['execute_data'], ['allowed_classes' => false]);
         if (!is_array($data) || (int) ($data['case_id'] ?? 0) !== $caseId)
         {
             return 'job data does not match this case';
@@ -346,6 +390,112 @@ class ResumeCase extends Command
         }
 
         return null;
+    }
+
+    protected function prepareCleanupJob(\XF\App $app, int $caseId, OutputInterface $output): bool
+    {
+        if (!RecoveryDisposition::lock($app, $caseId))
+        {
+            $output->writeln('  <error>The case is being finalized or reviewed by another runner.</error>');
+            return false;
+        }
+        $db = $app->db();
+        $db->beginTransaction();
+        try
+        {
+            $userIds = $this->cleanupUserIds($app, $caseId, true);
+            $uniqueId = 'usipsNcmecFinalize' . $caseId;
+            $job = $db->fetchRow('SELECT * FROM xf_job WHERE unique_key = ? FOR UPDATE', $uniqueId);
+            $problem = $job ? $this->getJobProblem($job, $caseId) : null;
+            if ($problem)
+            {
+                throw new \RuntimeException($problem);
+            }
+            $state = ['case_id' => $caseId, 'user_ids' => $userIds, 'phase' => 'cleanup',
+                'state' => 'attachments', 'current_user_index' => 0];
+            if ($job)
+            {
+                $now = time();
+                $due = (int)$job['trigger_date'] === $now ? $now - 1 : $now;
+                // Invalidate arrays fetched before this reset: Manager claims
+                // jobs by their old trigger_date before using execute_data.
+                $db->query('UPDATE xf_job SET execute_data = ?, trigger_date = ? WHERE job_id = ?',
+                    [serialize($state), $due, $job['job_id']]);
+            }
+            else
+            {
+                $app->jobManager()->enqueueUnique($uniqueId, 'USIPS\NCMEC:FinalizeCase', $state);
+            }
+            $db->commit();
+            $app->em()->clearEntityCache();
+            return true;
+        }
+        catch (\Throwable $e)
+        {
+            $db->rollback();
+            $output->writeln('  <error>Cleanup-only refused: ' . htmlspecialchars($e->getMessage(), ENT_QUOTES) . '</error>');
+            return false;
+        }
+        finally
+        {
+            RecoveryDisposition::unlock($app, $caseId);
+        }
+    }
+
+    /** Current cleanup coverage, reread under locks before starting the job. */
+    protected function cleanupUserIds(\XF\App $app, int $caseId, bool $lock): array
+    {
+        $db = $app->db();
+        $suffix = $lock ? ' FOR UPDATE' : '';
+        $case = $db->fetchRow('SELECT * FROM xf_usips_ncmec_case WHERE case_id = ?' . $suffix, $caseId);
+        if (!$case || !$case['submitted_on'] || !$case['finalized_on'])
+        {
+            throw new \RuntimeException('The case is no longer finalized and submitted.');
+        }
+        $userIds = array_values(array_unique(array_map('intval', $db->fetchAllColumn('SELECT held.user_id
+            FROM xf_usips_ncmec_incident_user AS held INNER JOIN xf_usips_ncmec_incident AS incident
+                ON incident.incident_id = held.incident_id WHERE incident.case_id = ? AND held.user_id > 0'
+            . $suffix, $caseId))));
+        if (!$userIds || count($db->fetchAllColumn('SELECT user_id FROM xf_user WHERE user_id IN ('
+            . $db->quote($userIds) . ')' . $suffix)) !== count($userIds))
+        {
+            throw new \RuntimeException('Every current incident subject must have a corresponding user.');
+        }
+        $reports = $db->fetchAll('SELECT * FROM xf_usips_ncmec_report
+            WHERE case_id = ? AND superseded_by_report_id IS NULL' . $suffix, $caseId);
+        if (count($reports) !== ($case['reported_person_id'] ? 1 : count($userIds)))
+        {
+            throw new \RuntimeException('Cleanup requires one unambiguous active report for each current subject.');
+        }
+        $covered = [];
+        foreach ($reports as $report)
+        {
+            if (!$report['ncmec_report_id'] || !$report['submitted_on'] || !$report['files_verified'])
+            {
+                throw new \RuntimeException('Every active report must be finished with its file list verified before cleanup-only.');
+            }
+            $scope = $report['subject_user_ids'] === null ? null
+                : json_decode($report['subject_user_ids'], true, 512, JSON_THROW_ON_ERROR);
+            if ($case['reported_person_id'])
+            {
+                if (!is_array($scope) || array_diff($userIds, $scope))
+                {
+                    throw new \RuntimeException('The combined report has no frozen scope covering every current subject.');
+                }
+            }
+            else
+            {
+                $subjectId = (int)$report['subject_user_id'];
+                if (!in_array($subjectId, $userIds, true) || isset($covered[$subjectId])
+                    || ($scope !== null && (!is_array($scope) || !in_array($subjectId, $scope, true))))
+                {
+                    throw new \RuntimeException('The active report subject coverage is ambiguous or no longer matches the case.');
+                }
+                $covered[$subjectId] = true;
+            }
+        }
+        sort($userIds);
+        return $userIds;
     }
 
     /**
@@ -385,8 +535,9 @@ class ResumeCase extends Command
     }
 
     /**
-     * Evidence attachments still held locally (copies are deleted only after
-     * upload + fileinfo succeed), for one subject or the whole case.
+     * Count physically retained original attachments for one subject or the
+     * whole case. Receipts alone never authorize deletion: cleanup requires a
+     * persisted finish, verified file list, exact source snapshot and hold checks.
      */
     protected function countOutstandingEvidence(\XF\Db\AbstractAdapter $db, int $caseId, ?int $userId): int
     {

@@ -116,17 +116,45 @@ Users can report suspected CSEM using the standard report function with emergenc
 
 ## Submission completion and retained evidence
 
-Upload and file-information receipts do not authorize removing local evidence. Originals remain until the report has a persisted successful `/finish`, its returned file list is verified, and cleanup passes the current preservation checks. An attachment also needs the persisted snapshot captured for its upload to match its current row. Upload staging refreshes stale cached entities before taking that snapshot.
+Upload and file-information receipts do not authorize removing local evidence. Originals remain until the report has a persisted successful `/finish`, its returned file list is verified, and cleanup passes the current preservation checks. An attachment also needs the persisted snapshot captured for its upload to match its current row. Upload staging refreshes stale cached entities before taking that snapshot. Before any upload, the complete staged bytes must match the stored size and MD5. Truncated reads, corruption and write failures discard only the temporary copy and retain the original.
 
 A successful `/finish` is recorded before checking the returned file list. A verification mismatch is logged and retains originals; it does not erase the successful submission or cause another `/finish` on resume. The 1.3.4 migration adds `files_verified` and upload snapshots without backfilling unverifiable historical records. An old submitted timestamp alone cannot authorize cleanup.
 
 Missing legacy source content is exported explicitly as unavailable association metadata, with `content_exported=false`. It is never represented as an exported copy of the missing content, and the metadata cannot authorize deletion if an original later reappears. An unfinished report whose immutable primary export omitted a missing association can receive a separately acknowledged `<type>s.missing.json` supplement. The primary archive remains unchanged.
 
-Closed historical reports cannot accept that supplement. Historical exports without a manifest also cannot prove which still-existing rows were exported. Those cases require operator review and, where evidence is unreported, a separate report. Changed sources, independent holds and threads containing unrelated participants or descendants remain retained and logged for review; the report workflow does not grant permission to delete them. One subject requiring a separate report no longer prevents independent subjects' reports from progressing, although the case remains unsubmitted while its acknowledgement checks fail.
+Closed historical reports cannot accept that supplement. The operator recovery command below can record currently missing sources as unavailable, reconcile a verified terminal file list, or replace a confirmed expired attempt. Historical exports without a manifest cannot prove which still-existing rows were exported; live unacknowledged evidence still requires a separate report. Changed sources, independent holds and threads containing unrelated participants or descendants remain retained and logged for review; the report workflow does not grant permission to delete them. One subject requiring a separate report no longer prevents independent subjects' reports from progressing, although the case remains unsubmitted while its acknowledgement checks fail.
 
 Preservation checks continue to use indexed current reads and shared locks. The change does not remove those guards or establish their production performance cost.
 
-Validation on 2026-10-01 passed 105 pure tests (470 assertions) and 30 actual Submitter/FinalizeCase runtime tests (888 assertions) against an isolated disposable XenForo database. Fake API responses covered expired unfinished reports, finish verification failure, immutable missing-source supplements, stale attachment caches and independent subjects. No real NCMEC report was submitted.
+Validation on 2026-10-01 passed 105 pure tests (470 assertions) and 70 actual Submitter/FinalizeCase/recovery runtime cases (2,056 assertions) against isolated disposable XenForo database `xf_prune_review3`. Fake API responses covered expired unfinished reports, finish verification failure, missing-source legacy recovery, orphan file reconciliation, exact receipt identities, upload size/MD5 corruption, independent holds and subjects, cleanup-only resumption, transaction rollback, and stale prefetched jobs across same-second resets. Both real CLI commands ran through XenForo. The 1.3.5 schema migration also passed an idempotent rerun. No real NCMEC report was submitted.
+
+## Operator recovery
+
+Version 1.3.5 adds `usips-ncmec:recover-report`. It defaults to a read-only preview and never calls the remote API. It requires exact local case/report IDs, the remote report ID, a numeric existing administrator ID with `usips_ncmec` (or super-admin status), and a reason. Applying a reviewed action requires `--execute`. Every applied decision records its actor, reason, identities and evidence in `xf_usips_ncmec_recovery_log`; old reports, receipts and exports remain intact. A busy case or recently running finalize job is refused.
+
+Choose the action for the diagnosed condition:
+
+- `missing-review`: record unacknowledged originals that are currently absent as missing-at-review metadata. The report must be finished. If its local timestamp was lost, supply an archived exact-report successful `/finish` or `5102` response, or a verified finished review file. This restores only the finished timestamp and leaves `files_verified=0` until a separate `verify-files` decision. A disposition stops applying if the original returns or its association changes; it never grants permission to delete content. Existing unacknowledged originals are refused. For a combined legacy report, a single matching receipted `users.json` archive can establish the reviewed subject scope for case bookkeeping; this does not backfill its unknown deletion scope or authorize legacy cleanup.
+- `verify-files`: reconcile a finished report using an archived successful `/finish` response (`--api-log-id`) or an independently verified complete terminal file list (`--review-file`). All local upload/file-information receipts must be complete and present in that list. Additional remote orphan IDs are recorded in the audit. This does not invent receipts or upload snapshots for historical files.
+- `replace-expired`: require an archived exact-report `5001` response or independently verified remote absence. Local finish state, archived successful `/finish`, or archived `5102` blocks replacement. Available originals must pass size/hash validation. The old attempt is linked to a fresh local report, and any stopped finalize job restarts from initial state while retaining its job ID. The tool itself uploads nothing.
+
+Preview, review its output, then repeat with `--execute`. These example IDs are placeholders:
+
+```sh
+php cmd.php usips-ncmec:recover-report 42 81 --remote-id=123456 --action=missing-review --operator=7 --reason='Reviewed unavailable legacy sources'
+php cmd.php usips-ncmec:recover-report 42 81 --remote-id=123456 --action=verify-files --operator=7 --reason='Reconciled terminal file list' --api-log-id=901
+php cmd.php usips-ncmec:recover-report 42 81 --remote-id=123456 --action=replace-expired --operator=7 --reason='Confirmed expired remote attempt' --review-file=/secure/review.json
+```
+
+Use an independently verified review file only when archived API evidence is insufficient. The JSON must have exactly these keys; IDs are integers, file IDs are strings, and `reference` identifies the actual external confirmation. Merely copying this example is not confirmation:
+
+```json
+{"case_id":42,"report_id":81,"ncmec_report_id":123456,"status":"finished","reference":"NCMEC confirmation reference","file_ids":["FILE-A","FILE-B"]}
+```
+
+For confirmed expiry, replace `status` with `"expired"` and replace `file_ids` with `"confirmed_absent":true`. Do not supply both `--api-log-id` and `--review-file`.
+
+Recovery retains evidence when proofs are missing, incomplete, or contradictory. It cannot recreate originals already lost before preservation guards existed. Follow the resume command printed after a successful decision; normal resume uses the guarded Submitter/FinalizeCase path and can upload evidence to a replacement report. If the case was already submitted, use `php cmd.php usips-ncmec:resume-case CASE_ID --cleanup-only` to preview, then add `--execute` to run the guarded cleanup phase. Cleanup-only requires finished and verified active reports; it cannot submit or finish a report again and retains independently held or unverifiable sources.
 
 ## Technical Notes
 

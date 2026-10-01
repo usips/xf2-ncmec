@@ -8,6 +8,7 @@ use USIPS\NCMEC\Entity\ReportFile;
 use USIPS\NCMEC\Service\Api\Client;
 use USIPS\NCMEC\SubmissionCleanup;
 use USIPS\NCMEC\ContentExport;
+use USIPS\NCMEC\RecoveryDisposition;
 use XF\Entity\User;
 use XF\Service\AbstractService;
 
@@ -187,10 +188,9 @@ class Submitter extends AbstractService
             $tempFile = $this->stageAttachmentToTemp($attachmentData);
             if ($tempFile === null)
             {
-                // Never delete evidence we could not read, because storage may
-                // only be unavailable for a while. Report a failure so the job
-                // retries and, if the problem persists, halts before finishing.
-                $error = 'file could not be read from storage (' . $attachmentData->getAbstractedDataPath() . ')';
+                // Keep the original when storage or a partial/corrupt read
+                // prevents staging bytes matching the attachment metadata.
+                $error = 'file could not be staged with its recorded size and MD5 (' . $attachmentData->getAbstractedDataPath() . ')';
                 \XF::logError("NCMEC: evidence data_id {$dataId} for report #{$this->report->report_id}: {$error}");
                 $results[$dataId] = ['ok' => false, 'error' => $error];
                 continue;
@@ -355,7 +355,7 @@ class Submitter extends AbstractService
         $db = $this->db();
         $report = $this->getExistingReport();
         $sql = "
-            SELECT COUNT(DISTINCT iad.data_id)
+            SELECT iad.*
             FROM xf_usips_ncmec_incident_attachment_data AS iad
             INNER JOIN xf_usips_ncmec_incident AS i ON (iad.incident_id = i.incident_id)
             WHERE i.case_id = ?
@@ -378,7 +378,18 @@ class Submitter extends AbstractService
             $params[] = $this->subject->user_id;
         }
 
-        return (int) $db->fetchOne($sql . ' LOCK IN SHARE MODE', $params);
+        $outstanding = $db->fetchAll($sql . ' LOCK IN SHARE MODE', $params);
+        $dispositions = $report && $report->submitted_on
+            ? RecoveryDisposition::records($this->app, (int)$report->report_id) : [];
+        $unacknowledged = [];
+        foreach ($outstanding as $association)
+        {
+            if (!RecoveryDisposition::attachmentMissing($this->app, $association, $dispositions))
+            {
+                $unacknowledged[(int)$association['data_id']] = true;
+            }
+        }
+        return count($unacknowledged);
     }
 
     protected function getReportFileLogContext(ReportFile $reportFile): array
@@ -407,6 +418,13 @@ class Submitter extends AbstractService
             return 1;
         }
         $unacknowledged = 0;
+        $dispositions = RecoveryDisposition::records($this->app, (int)$report->report_id);
+        if ($scope === null && $this->case->reported_person_id && $dispositions)
+        {
+            // Legacy reports keep their unknown scope for deletion guards. A
+            // reviewed archived subject list still binds case bookkeeping.
+            $scope = $dispositions[0]['subject_user_ids'];
+        }
         if ($this->case->reported_person_id && $scope !== null)
         {
             $currentSubjects = $db->fetchAllColumn('SELECT DISTINCT held.user_id FROM xf_usips_ncmec_incident_user AS held
@@ -420,6 +438,11 @@ class Submitter extends AbstractService
             $this->case->case_id);
         foreach ($associations as $association)
         {
+            if (($scope === null || in_array((int)$association['user_id'], $scope, true))
+                && RecoveryDisposition::contentMissing($this->app, $association, $dispositions))
+            {
+                continue;
+            }
             $filename = $association['content_type'] . 's.json';
             $receipt = $db->fetchOne('SELECT 1 FROM xf_usips_ncmec_report_file
                 WHERE report_id = ? AND case_id = ? AND ncmec_report_id = ? AND supplemental_key = ?
@@ -487,42 +510,121 @@ class Submitter extends AbstractService
     }
 
     /**
-     * Copy an attachment's stored bytes to a fresh temp file. Returns the temp
-     * path, or null if the source file could not be read.
+     * Stage only a complete copy matching XF's recorded byte count and MD5.
+     * No receipt may acknowledge a truncated or corrupt storage read.
      */
     protected function stageAttachmentToTemp(\XF\Entity\AttachmentData $attachmentData): ?string
     {
         $filePath = $attachmentData->getAbstractedDataPath();
-        $tempFile = \XF\Util\File::getTempFile();
+        $expectedSize = (int)$attachmentData->file_size;
+        $expectedHash = strtolower((string)$attachmentData->file_hash);
+        if ($expectedSize < 0 || !preg_match('/^[a-f0-9]{32}$/D', $expectedHash))
+        {
+            return null;
+        }
 
+        $tempFile = null;
+        $source = null;
+        $destination = null;
+        $verified = false;
         try
         {
-            $fs = \XF::app()->fs();
-            $stream = $fs->readStream($filePath);
-            if ($stream)
+            $tempFile = \XF\Util\File::getTempFile();
+            if (!is_string($tempFile) || $tempFile === '')
             {
-                $written = file_put_contents($tempFile, $stream);
-                fclose($stream);
-                if ($written !== false)
+                return null;
+            }
+
+            try
+            {
+                $source = $this->app->fs()->readStream($filePath);
+            }
+            catch (\Throwable $e)
+            {
+                // A legacy plain path can still be read directly below.
+            }
+            if (!is_resource($source) && strpos($filePath, '://') === false)
+            {
+                $source = @fopen($filePath, 'rb');
+            }
+            if (!is_resource($source))
+            {
+                return null;
+            }
+
+            $destination = @fopen($tempFile, 'wb');
+            if (!is_resource($destination))
+            {
+                return null;
+            }
+            $copied = 0;
+            while (!feof($source))
+            {
+                $chunk = @fread($source, 1048576);
+                if ($chunk === false || ($chunk === '' && !feof($source)))
                 {
-                    return $tempFile;
+                    return null;
+                }
+                $length = strlen($chunk);
+                $copied += $length;
+                if ($copied > $expectedSize)
+                {
+                    return null;
+                }
+                $offset = 0;
+                while ($offset < $length)
+                {
+                    $written = $this->writeAttachmentStageChunk($destination, substr($chunk, $offset));
+                    if ($written === false || $written <= 0 || $written > $length - $offset)
+                    {
+                        return null;
+                    }
+                    $offset += $written;
                 }
             }
-        }
-        catch (\Exception $e)
-        {
-            // Covers missing files and storage errors (e.g. S3). Handled below.
-        }
 
-        // Legacy fallback for a plain filesystem path. Abstracted paths
-        // (internal-data://...) are not PHP stream wrappers, so skip them here.
-        if (strpos($filePath, '://') === false && file_exists($filePath) && copy($filePath, $tempFile))
-        {
+            // Closing flushes buffered writes before inspecting the actual file.
+            $closed = @fclose($destination);
+            $destination = null;
+            if (!$closed || $copied !== $expectedSize)
+            {
+                return null;
+            }
+            clearstatcache(true, $tempFile);
+            $stagedHash = @md5_file($tempFile);
+            if (@filesize($tempFile) !== $expectedSize || !is_string($stagedHash)
+                || !hash_equals($expectedHash, $stagedHash))
+            {
+                return null;
+            }
+            $verified = true;
             return $tempFile;
         }
+        catch (\Throwable $e)
+        {
+            return null;
+        }
+        finally
+        {
+            if (is_resource($source))
+            {
+                @fclose($source);
+            }
+            if (is_resource($destination))
+            {
+                @fclose($destination);
+            }
+            if (!$verified && is_string($tempFile) && $tempFile !== '')
+            {
+                @unlink($tempFile);
+            }
+        }
+    }
 
-        @unlink($tempFile);
-        return null;
+    /** @return int|false */
+    protected function writeAttachmentStageChunk($destination, string $chunk)
+    {
+        return @fwrite($destination, $chunk);
     }
 
     /**
@@ -1149,7 +1251,8 @@ class Submitter extends AbstractService
     public function getExistingReport(): ?Report
     {
         $finder = $this->finder('USIPS\NCMEC:Report')
-            ->where('case_id', $this->case->case_id);
+            ->where('case_id', $this->case->case_id)
+            ->where('superseded_by_report_id', null);
 
         // If we have a reported person ID, we are doing a single report for the case
         // Otherwise, we are doing a report for the specific subject

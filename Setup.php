@@ -125,6 +125,7 @@ class Setup extends AbstractSetup
             $table->addColumn('subject_user_ids', 'mediumtext')->nullable();
             $table->addColumn('submitted_on', 'int')->nullable()->setDefault(null);
             $table->addColumn('files_verified', 'tinyint', 1)->setDefault(0);
+            $table->addColumn('superseded_by_report_id', 'int')->nullable()->setDefault(null);
             $table->addPrimaryKey('report_id');
             $table->addUniqueKey(['ncmec_report_id']);
             $table->addKey(['case_id']);
@@ -178,6 +179,8 @@ class Setup extends AbstractSetup
             $table->addKey(['request_date']);
             $table->addKey(['environment', 'request_date']);
         });
+
+        $this->createRecoveryLogTable();
 
         // Add denormalized column to track incident relationships
         $this->schemaManager()->alterTable('xf_attachment_data', function(\XF\Db\Schema\Alter $table)
@@ -432,6 +435,42 @@ class Setup extends AbstractSetup
         }
     }
 
+    public function upgrade1030500Step1()
+    {
+        if (!$this->schemaManager()->columnExists('xf_usips_ncmec_report', 'superseded_by_report_id'))
+        {
+            $this->schemaManager()->alterTable('xf_usips_ncmec_report', function(Alter $table)
+            {
+                $table->addColumn('superseded_by_report_id', 'int')->nullable()->setDefault(null);
+            });
+        }
+        $this->createRecoveryLogTable();
+    }
+
+    protected function createRecoveryLogTable(): void
+    {
+        if ($this->schemaManager()->tableExists('xf_usips_ncmec_recovery_log'))
+        {
+            return;
+        }
+        $this->schemaManager()->createTable('xf_usips_ncmec_recovery_log', function(Create $table)
+        {
+            $table->addColumn('recovery_id', 'int')->autoIncrement();
+            $table->addColumn('report_id', 'int');
+            $table->addColumn('case_id', 'int');
+            $table->addColumn('ncmec_report_id', 'int');
+            $table->addColumn('action', 'varchar', 30);
+            $table->addColumn('operator_user_id', 'int');
+            $table->addColumn('operator_username', 'varchar', 50);
+            $table->addColumn('reason', 'text');
+            $table->addColumn('created_date', 'int');
+            $table->addColumn('review_data', 'mediumblob');
+            $table->addPrimaryKey('recovery_id');
+            $table->addKey(['report_id', 'action']);
+            $table->addKey(['case_id', 'created_date']);
+        });
+    }
+
     public function uninstall(array $stepParams = [])
     {
         $sm = $this->schemaManager();
@@ -449,6 +488,7 @@ class Setup extends AbstractSetup
         $sm->dropTable('xf_usips_ncmec_incident_content');
         $sm->dropTable('xf_usips_ncmec_incident_user');
         $sm->dropTable('xf_usips_ncmec_api_log');
+        $sm->dropTable('xf_usips_ncmec_recovery_log');
         $sm->dropTable('xf_usips_ncmec_report_file');
         $sm->dropTable('xf_usips_ncmec_report');
         $sm->dropTable('xf_usips_ncmec_incident');

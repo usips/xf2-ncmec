@@ -338,9 +338,10 @@ abstract class RuntimeTestCase extends TestCase
 
     protected function evidence(array $fixture, bool $writeBytes = true): int
     {
-        $hash = bin2hex(random_bytes(16));
+        $bytes = 'NCMEC runtime fixture bytes';
+        $fileKey = bin2hex(random_bytes(16));
         $dataId = $this->insert('xf_attachment_data', ['user_id' => $fixture['user_id'], 'filename' => 'evidence.txt',
-            'file_hash' => $hash, 'file_key' => $hash, 'file_size' => 26, 'attach_count' => 0,
+            'file_hash' => md5($bytes), 'file_key' => $fileKey, 'file_size' => strlen($bytes), 'attach_count' => 0,
             'usips_ncmec_incident_count' => 1]);
         $this->associateEvidence($fixture, $dataId);
         $data = \XF::em()->find('XF:AttachmentData', $dataId);
@@ -348,7 +349,7 @@ abstract class RuntimeTestCase extends TestCase
         $this->files[] = $data->getAbstractedThumbnailPath();
         if ($writeBytes)
         {
-            \XF::app()->fs()->put($path, 'NCMEC runtime fixture bytes');
+            \XF::app()->fs()->put($path, $bytes);
         }
         return $dataId;
     }
