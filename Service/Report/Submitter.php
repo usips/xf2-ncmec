@@ -6,6 +6,8 @@ use USIPS\NCMEC\Entity\CaseFile;
 use USIPS\NCMEC\Entity\Report;
 use USIPS\NCMEC\Entity\ReportFile;
 use USIPS\NCMEC\Service\Api\Client;
+use USIPS\NCMEC\SubmissionCleanup;
+use USIPS\NCMEC\ContentExport;
 use XF\Entity\User;
 use XF\Service\AbstractService;
 
@@ -90,6 +92,9 @@ class Submitter extends AbstractService
         // 2. Open Report with NCMEC if not already opened
         if (!$this->report->ncmec_report_id)
         {
+            $this->report->subject_user_ids = array_values(array_unique(array_map(
+                static fn($subject) => (int)$subject->user_id, $this->subjects)));
+            $this->report->save();
             $xml = $this->buildReportXml();
             $response = $this->apiClient->submitReport($xml);
             
@@ -154,9 +159,7 @@ class Submitter extends AbstractService
             {
                 if ($reportFile->file_details_submitted)
                 {
-                    // Fully sent on an earlier run; only our copy is left to remove.
-                    $attachmentData->delete();
-                    $results[$dataId] = ['ok' => true, 'error' => ''];
+                    $results[$dataId] = $this->cleanupSentAttachment($attachmentData);
                 }
                 else
                 {
@@ -243,8 +246,7 @@ class Submitter extends AbstractService
                     {
                         $p['rf']->file_details_submitted = true;
                         $p['rf']->save();
-                        $p['ad']->delete();
-                        $results[$dataId] = ['ok' => true, 'error' => ''];
+                        $results[$dataId] = $this->cleanupSentAttachment($p['ad']);
                     }
                     else
                     {
@@ -269,6 +271,22 @@ class Submitter extends AbstractService
         return $results;
     }
 
+    protected function cleanupSentAttachment(\XF\Entity\AttachmentData $data): array
+    {
+        try
+        {
+            $cleanup = (new SubmissionCleanup($this->app, $this->report))->deleteAttachmentData($data);
+        }
+        catch (\Throwable $e)
+        {
+            // A successful remote receipt stays successful even when another
+            // hold or a local cleanup error requires us to keep the original.
+            \XF::logException($e, false, "NCMEC retained confirmed evidence data_id {$data->data_id}: ");
+            $cleanup = 'retained';
+        }
+        return ['ok' => true, 'error' => '', 'cleanup' => $cleanup];
+    }
+
     /**
      * Report data_ids that are linked to this subject's evidence but no longer
      * exist as attachment data. Returns them with whether they were confirmed
@@ -289,9 +307,10 @@ class Submitter extends AbstractService
         if ($report)
         {
             $sent = $this->db()->fetchPairs("
-                SELECT data_id, file_details_submitted
+                SELECT data_id, (file_details_submitted = 1 AND ncmec_file_id IS NOT NULL AND ncmec_file_id <> '')
                 FROM xf_usips_ncmec_report_file
                 WHERE report_id = ? AND data_id IN (" . $this->db()->quote($dataIds) . ")
+                LOCK IN SHARE MODE
             ", $report->report_id);
         }
 
@@ -304,22 +323,29 @@ class Submitter extends AbstractService
     }
 
     /**
-     * Count evidence attachments for this report's subject(s) that are still
-     * held locally. Local copies are deleted only after upload + fileinfo
-     * succeed, so a non-zero count means evidence is still unsent and the
-     * NCMEC report must not be finished.
+     * Count absent or incomplete persisted send receipts. Shared evidence kept
+     * locally for another hold is sent; missing originals without a receipt
+     * remain unsent and must prevent completion.
      */
     public function countOutstandingEvidence(): int
     {
         $db = $this->db();
+        $report = $this->getExistingReport();
         $sql = "
             SELECT COUNT(DISTINCT iad.data_id)
             FROM xf_usips_ncmec_incident_attachment_data AS iad
             INNER JOIN xf_usips_ncmec_incident AS i ON (iad.incident_id = i.incident_id)
-            INNER JOIN xf_attachment_data AS ad ON (ad.data_id = iad.data_id)
             WHERE i.case_id = ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM xf_usips_ncmec_report_file AS receipt
+                    WHERE receipt.report_id = ? AND receipt.case_id = i.case_id
+                        AND receipt.data_id = iad.data_id
+                        AND receipt.ncmec_report_id = ?
+                        AND receipt.ncmec_file_id IS NOT NULL AND receipt.ncmec_file_id <> ''
+                        AND receipt.file_details_submitted = 1
+                )
         ";
-        $params = [$this->case->case_id];
+        $params = [$this->case->case_id, $report ? $report->report_id : 0, $report ? $report->ncmec_report_id : 0];
 
         // Mirrors FinalizeCase's file query: in single-report mode every file in
         // the case belongs to the one report; otherwise only this subject's files.
@@ -329,7 +355,7 @@ class Submitter extends AbstractService
             $params[] = $this->subject->user_id;
         }
 
-        return (int) $db->fetchOne($sql, $params);
+        return (int) $db->fetchOne($sql . ' LOCK IN SHARE MODE', $params);
     }
 
     protected function getReportFileLogContext(ReportFile $reportFile): array
@@ -339,6 +365,51 @@ class Submitter extends AbstractService
             'data_id' => $reportFile->data_id,
             'original_file_name' => $reportFile->original_file_name,
         ];
+    }
+
+    public function countUnacknowledgedContent(): int
+    {
+        $report = $this->getExistingReport();
+        if (!$report || !$report->submitted_on)
+        {
+            return 1;
+        }
+        $db = $this->db();
+        $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
+        $scope = $db->fetchOne('SELECT subject_user_ids FROM xf_usips_ncmec_report WHERE report_id = ? LOCK IN SHARE MODE',
+            $report->report_id);
+        $scope = $scope === null ? null : json_decode($scope, true, 512, JSON_THROW_ON_ERROR);
+        if ($scope !== null && (!is_array($scope) || !$scope))
+        {
+            return 1;
+        }
+        $unacknowledged = 0;
+        if ($this->case->reported_person_id && $scope !== null)
+        {
+            $currentSubjects = $db->fetchAllColumn('SELECT DISTINCT held.user_id FROM xf_usips_ncmec_incident_user AS held
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = held.incident_id
+                WHERE incident.case_id = ? AND held.user_id > 0 LOCK IN SHARE MODE', $this->case->case_id);
+            $unacknowledged += count(array_diff(array_map('intval', $currentSubjects), $scope));
+        }
+        $associations = $db->fetchAll('SELECT content.* FROM xf_usips_ncmec_incident_content AS content
+            INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = content.incident_id
+            WHERE incident.case_id = ? AND content.user_id IN (' . $db->quote($userIds) . ') LOCK IN SHARE MODE',
+            $this->case->case_id);
+        foreach ($associations as $association)
+        {
+            $filename = $association['content_type'] . 's.json';
+            $receipt = $db->fetchOne('SELECT 1 FROM xf_usips_ncmec_report_file
+                WHERE report_id = ? AND case_id = ? AND ncmec_report_id = ? AND supplemental_key = ?
+                    AND ncmec_file_id IS NOT NULL AND ncmec_file_id <> \'\' AND file_details_submitted = 1
+                LIMIT 1 LOCK IN SHARE MODE', [$report->report_id, $this->case->case_id, $report->ncmec_report_id, $filename]);
+            if (($scope !== null && !in_array((int)$association['user_id'], $scope, true)) || !$receipt
+                || !$this->app->fs()->has('internal-data://ncmec/report_' . $report->report_id . '/' . $filename)
+                || !ContentExport::containsAssociation($this->app, (int)$report->report_id, $association))
+            {
+                $unacknowledged++;
+            }
+        }
+        return $unacknowledged;
     }
 
     /**
@@ -458,7 +529,7 @@ class Submitter extends AbstractService
         $this->exportAllContent($reportId);
     }
 
-    public function exportUserData(int $reportId = null)
+    public function exportUserData(?int $reportId = null)
     {
         if ($reportId === null)
         {
@@ -596,83 +667,143 @@ class Submitter extends AbstractService
         ", [$this->case->case_id]);
     }
 
-    public function exportContentType(string $type, int $reportId = null)
+    public function exportContentType(string $type, ?int $reportId = null)
     {
+        if (!preg_match('/^[a-z0-9_]+$/D', $type))
+        {
+            throw new \RuntimeException('Unsupported NCMEC content export type.');
+        }
         if ($reportId === null)
         {
             $this->ensureReportOpened();
             $reportId = $this->report->report_id;
         }
-
-        $userIds = [];
-        foreach ($this->subjects as $subject)
+        else
         {
-            $userIds[] = $subject->user_id;
+            $this->report = $this->getExistingReport();
+            if (!$this->report || (int)$this->report->report_id !== $reportId)
+            {
+                throw new \RuntimeException('NCMEC content export requires the current report.');
+            }
         }
-
+        $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
         $filename = $type . 's.json';
-        
-        // We need to stream this to avoid memory issues
-        $tempFile = \XF\Util\File::getTempFile();
-        $handle = fopen($tempFile, 'w');
-        fwrite($handle, "[\n");
-        
-        $first = true;
-        $page = 1;
-        $perPage = 1000;
-
-        while (true)
-        {
-            $incidentContents = $this->finder('USIPS\NCMEC:IncidentContent')
-                ->where('user_id', $userIds)
-                ->where('content_type', $type)
-                ->with('Incident', true)
-                ->where('Incident.case_id', $this->case->case_id)
-                ->limitByPage($page, $perPage)
-                ->fetch();
-
-            if (!$incidentContents->count())
-            {
-                break;
-            }
-
-            foreach ($incidentContents as $content)
-            {
-                $entity = $content->getContent();
-                if ($entity)
-                {
-                    if (!$first)
-                    {
-                        fwrite($handle, ",\n");
-                    }
-                    fwrite($handle, json_encode($entity->toArray(), JSON_PRETTY_PRINT));
-                    $first = false;
-                }
-            }
-            
-            $this->app->em()->clearEntityCache(); // Clear cache to free memory
-            $page++;
-        }
-        
-        fwrite($handle, "\n]");
-        fclose($handle);
-
-        // Save to internal storage
-        $fs = \XF::app()->fs();
         $abstractPath = "internal-data://ncmec/report_{$reportId}/{$filename}";
-        
-        $readHandle = fopen($tempFile, 'r');
-        $fs->putStream($abstractPath, $readHandle);
-        if (is_resource($readHandle)) fclose($readHandle);
-
-        // Upload to NCMEC
+        $fs = $this->app->fs();
+        $receipt = $this->db()->fetchRow('SELECT ncmec_file_id, file_details_submitted
+            FROM xf_usips_ncmec_report_file WHERE report_id = ? AND supplemental_key = ?
+            LIMIT 1 LOCK IN SHARE MODE', [$reportId, $filename]);
+        $tempFile = \XF\Util\File::getTempFile();
+        $manifestFile = null;
+        $handle = null;
+        $manifest = null;
         try
         {
+            if ($receipt && $receipt['ncmec_file_id'])
+            {
+                // Upload receipt and archive refer to one immutable snapshot.
+                // A retry may resend fileinfo, but must never replace its local
+                // snapshot with later evidence that was never remotely uploaded.
+                if (!$fs->has($abstractPath))
+                {
+                    throw new \RuntimeException('The original NCMEC content export is unavailable; retaining its evidence.');
+                }
+                if ($receipt['file_details_submitted'])
+                {
+                    return;
+                }
+                $source = $fs->readStream($abstractPath);
+                $target = fopen($tempFile, 'w');
+                try
+                {
+                    if (!is_resource($source) || !is_resource($target) || stream_copy_to_stream($source, $target) === false)
+                    {
+                        throw new \RuntimeException('Could not stage the original NCMEC content export.');
+                    }
+                }
+                finally
+                {
+                    if (is_resource($source)) fclose($source);
+                    if (is_resource($target)) fclose($target);
+                }
+                $this->uploadSupplementalFile($tempFile, $filename);
+                return;
+            }
+
+            $manifestFile = \XF\Util\File::getTempFile();
+            $handle = fopen($tempFile, 'w');
+            $manifest = fopen($manifestFile, 'w');
+            fwrite($handle, "[\n");
+            $first = true;
+            $page = 1;
+            while (true)
+            {
+                $incidentContents = $this->finder('USIPS\\NCMEC:IncidentContent')
+                    ->where('user_id', $userIds)->where('content_type', $type)
+                    ->with('Incident', true)->where('Incident.case_id', $this->case->case_id)
+                    ->limitByPage($page, 1000)->fetch();
+                if (!$incidentContents->count())
+                {
+                    break;
+                }
+                foreach ($incidentContents as $content)
+                {
+                    $entity = $content->getContent();
+                    $row = $entity ? ContentExport::readEntity($entity) : null;
+                    if (!$row)
+                    {
+                        continue;
+                    }
+                    $association = $this->db()->fetchRow('SELECT content.*
+                        FROM xf_usips_ncmec_incident_content AS content
+                        INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = content.incident_id
+                        WHERE content.incident_id = ? AND content.content_type = ? AND content.content_id = ?
+                            AND content.user_id IN (' . $this->db()->quote($userIds) . ') AND incident.case_id = ?
+                        LOCK IN SHARE MODE', [$content->incident_id, $type, $content->content_id, $this->case->case_id]);
+                    if (!$association)
+                    {
+                        continue;
+                    }
+                    if (!$first) fwrite($handle, ",\n");
+                    fwrite($handle, json_encode(ContentExport::payload($entity, $row), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+                    $first = false;
+                    fwrite($manifest, json_encode([
+                        'incident_id' => (int)$association['incident_id'], 'content_type' => $type,
+                        'content_id' => (int)$association['content_id'], 'user_id' => (int)$association['user_id'],
+                        'snapshot' => ContentExport::fingerprint($row),
+                    ], JSON_THROW_ON_ERROR) . "\n");
+                }
+                $this->app->em()->clearEntityCache();
+                $page++;
+            }
+            fwrite($handle, "\n]");
+            fclose($handle);
+            $handle = null;
+            fclose($manifest);
+            $manifest = null;
+            foreach ([$abstractPath => $tempFile, "internal-data://ncmec/report_{$reportId}/{$type}s.manifest.jsonl" => $manifestFile] as $path => $localFile)
+            {
+                $stream = fopen($localFile, 'r');
+                try
+                {
+                    if ($fs->putStream($path, $stream) === false)
+                    {
+                        throw new \RuntimeException('Could not preserve the NCMEC content export.');
+                    }
+                }
+                finally
+                {
+                    if (is_resource($stream)) fclose($stream);
+                }
+            }
             $this->uploadSupplementalFile($tempFile, $filename);
         }
         finally
         {
+            if (is_resource($handle)) fclose($handle);
+            if (is_resource($manifest)) fclose($manifest);
             @unlink($tempFile);
+            if ($manifestFile) @unlink($manifestFile);
         }
     }
 
@@ -713,72 +844,56 @@ class Submitter extends AbstractService
         }
     }
 
-    public function deleteContent($maxRunTime = null)
+    public function deleteContent($maxRunTime = null, ?array &$cursor = null)
     {
         $startTime = microtime(true);
-
-        $userIds = [];
-        foreach ($this->subjects as $subject)
+        $this->report = $this->getExistingReport();
+        if (!$this->report || !$this->report->ncmec_report_id || !$this->report->submitted_on)
         {
-            $userIds[] = $subject->user_id;
+            throw new \RuntimeException('NCMEC content cleanup requires a finished report.');
         }
+        $cursor = $cursor ?: [0, '', 0];
+        $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
+        $db = $this->db();
+        $cleanup = new SubmissionCleanup($this->app, $this->report);
 
-        // We need to loop until done or timeout
-        // Since we are deleting, the list shrinks. We can just keep fetching the first batch.
-        
         while (true)
         {
-            $incidentContents = $this->finder('USIPS\NCMEC:IncidentContent')
-                ->where('user_id', $userIds)
-                ->with('Incident', true)
-                ->where('Incident.case_id', $this->case->case_id)
-                ->limit(100) // Batch size
-                ->fetch();
-
-            if (!$incidentContents->count())
+            // Retained associations remain useful audit links. A keyset cursor
+            // makes each one a completed cleanup decision, rather than fetching
+            // the first held batch forever or destroying those links to advance.
+            $rows = $db->fetchAll('SELECT content.incident_id, content.content_type, content.content_id
+                FROM xf_usips_ncmec_incident_content AS content
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = content.incident_id
+                WHERE incident.case_id = ? AND content.user_id IN (' . $db->quote($userIds) . ')
+                    AND (content.incident_id, content.content_type, content.content_id) > (?, ?, ?)
+                ORDER BY content.incident_id, content.content_type, content.content_id
+                LIMIT 100 LOCK IN SHARE MODE', [$this->case->case_id, ...$cursor]);
+            if (!$rows)
             {
-                return true; // Done
+                return true;
             }
-
-            foreach ($incidentContents as $content)
+            foreach ($rows as $row)
             {
+                $cursor = [(int)$row['incident_id'], $row['content_type'], (int)$row['content_id']];
                 try
                 {
-                    $entity = $content->getContent();
-
-                    if ($entity)
+                    $content = $this->em()->find('USIPS\\NCMEC:IncidentContent', $cursor);
+                    if ($content)
                     {
-                        // Direct entity deletion:
-                        // - Posts: _postDelete() removes attachments, updates thread
-                        // - Threads: _postDelete() removes all posts and their attachments
-                        // - ProfilePosts: _postDelete() removes attachments
-                        // First posts automatically trigger thread deletion via isFirstPost() check
-                        if ($entity instanceof \XF\Entity\Post && $entity->isFirstPost() && $entity->Thread)
-                        {
-                            $entity->Thread->delete();
-                        }
-                        else
-                        {
-                            $entity->delete();
-                        }
+                        $cleanup->deleteContent($content);
                     }
-
-                    // Delete the incident content record
-                    $content->delete();
                 }
-                catch (\Exception $e)
+                catch (\Throwable $e)
                 {
-                    // Log error but continue processing other content
-                    \XF::logException($e, false, "Failed to delete content entity or incident record for ID {$content->incident_content_id}: ");
+                    \XF::logException($e, false, "NCMEC retained incident {$row['incident_id']} {$row['content_type']} #{$row['content_id']}: ");
+                }
+                if ($maxRunTime && microtime(true) - $startTime >= $maxRunTime)
+                {
+                    return false;
                 }
             }
-            
             $this->app->em()->clearEntityCache();
-
-            if ($maxRunTime && (microtime(true) - $startTime > $maxRunTime))
-            {
-                return false; // Not done
-            }
         }
     }
 
@@ -816,8 +931,7 @@ class Submitter extends AbstractService
             {
                 $error = $response ? (string)$response->responseDescription : 'Unknown upload error';
                 \XF::logError("NCMEC Supplemental Upload Failed for {$filename}: $error");
-                // Not thrown: supplemental exports are also kept in internal-data.
-                return;
+                throw new \RuntimeException("NCMEC supplemental upload failed for {$filename}: {$error}");
             }
         }
 
@@ -844,6 +958,7 @@ class Submitter extends AbstractService
             {
                 $error = $response ? (string)$response->responseDescription : 'Unknown fileinfo error';
                 \XF::logError("NCMEC Supplemental fileinfo Failed for {$filename} (fileId {$reportFile->ncmec_file_id}): $error");
+                throw new \RuntimeException("NCMEC supplemental fileinfo failed for {$filename}: {$error}");
             }
         }
     }
@@ -856,9 +971,15 @@ class Submitter extends AbstractService
         // 4. Finish Report
         if (!$this->report->submitted_on && $this->report->ncmec_report_id)
         {
+            if ($this->countOutstandingEvidence() || $this->db()->fetchOne('SELECT 1 FROM xf_usips_ncmec_report_file
+                WHERE report_id = ? AND (ncmec_file_id IS NULL OR ncmec_file_id = \'\' OR file_details_submitted <> 1)
+                LIMIT 1 LOCK IN SHARE MODE', $this->report->report_id))
+            {
+                throw new \RuntimeException('NCMEC report cannot finish while file receipts remain unconfirmed.');
+            }
             $response = $this->apiClient->finishReport($this->report->ncmec_report_id);
             
-            if ($response)
+            if ($response && (string)$response->responseCode === '0')
             {
                 $this->verifySubmittedFiles($response);
                 
@@ -867,7 +988,7 @@ class Submitter extends AbstractService
             }
             else
             {
-                throw new \Exception("Failed to finish report: No response from NCMEC");
+                throw new \RuntimeException('Failed to finish report: ' . ($response ? (string)$response->responseDescription : 'No response from NCMEC'));
             }
         }
     }
@@ -900,6 +1021,7 @@ class Submitter extends AbstractService
         if (!empty($missing))
         {
             \XF::logError("NCMEC Report #{$this->report->report_id} finished but NCMEC response is missing file IDs: " . implode(', ', $missing));
+            throw new \RuntimeException('NCMEC finish response did not confirm every uploaded file.');
         }
         
         // Check for extra files (unexpected)
@@ -941,6 +1063,8 @@ class Submitter extends AbstractService
             $report->username = \XF::visitor()->username ?: 'System';
             $report->subject_user_id = $this->subject->user_id;
             $report->subject_username = $this->subject->username;
+            $report->subject_user_ids = array_values(array_unique(array_map(
+                static fn($subject) => (int)$subject->user_id, $this->subjects)));
             $report->save();
         }
 

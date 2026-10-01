@@ -10,7 +10,7 @@ class Attachment extends XFCP_Attachment
     {
         parent::_preDelete();
 
-        if ((new \USIPS\NCMEC\Preservation($this->db()))->isAttachmentPreserved(
+        if ((new \USIPS\NCMEC\Preservation($this->db(), $this))->isAttachmentPreserved(
             (int)$this->attachment_id, (int)$this->data_id, (string)$this->content_type, (int)$this->content_id
         ))
         {

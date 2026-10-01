@@ -10,8 +10,7 @@ class ChangeLog extends XFCP_ChangeLog
 
         $subqueries[] = "SELECT DISTINCT iu.user_id
             FROM xf_usips_ncmec_incident_user AS iu
-            INNER JOIN xf_usips_ncmec_incident AS i ON (iu.incident_id = i.incident_id)
-            WHERE i.submitted_on IS NOT NULL";
+            WHERE iu.user_id > 0";
 
         return $subqueries;
     }

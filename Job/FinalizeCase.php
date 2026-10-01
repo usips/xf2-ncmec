@@ -25,6 +25,7 @@ class FinalizeCase extends AbstractJob
         'total_files' => 0,
         'processed_files' => 0,
         'file_failures' => [], // data_id => failed attempts, for the current subject
+        'cleanup_cursor' => null,
     ];
 
     public function run($maxRunTime)
@@ -77,6 +78,7 @@ class FinalizeCase extends AbstractJob
                 $this->data['phase'] = 'cleanup';
                 $this->data['current_user_index'] = 0;
                 $this->data['state'] = 'content';
+                $this->data['cleanup_cursor'] = null;
                 return $this->resume();
             }
 
@@ -117,16 +119,45 @@ class FinalizeCase extends AbstractJob
 
             if ($openedReports->count() > 0)
             {
+                $currentIds = array_map('intval', $this->app->db()->fetchAllColumn('SELECT DISTINCT held.user_id
+                    FROM xf_usips_ncmec_incident_user AS held
+                    INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = held.incident_id
+                    WHERE incident.case_id = ? AND held.user_id > 0 LOCK IN SHARE MODE', $case->case_id));
+                $currentUsers = $this->app->em()->findByIds('XF:User', $currentIds);
+                if (!$currentUsers->count() || $currentUsers->count() !== count($currentIds))
+                {
+                    return $this->haltSubmission($case, 'ALL', 'A current incident subject has no corresponding user/report.');
+                }
+                $subjectGroups = $isSingleReport ? [$currentUsers] : $currentUsers;
+                foreach ($subjectGroups as $subjects)
+                {
+                    $verifier = $this->app->service('USIPS\NCMEC:Report\\Submitter', $case, $subjects);
+                    if ($verifier->countOutstandingEvidence() || $verifier->countUnacknowledgedContent())
+                    {
+                        return $this->haltSubmission($case, 'ALL',
+                            'Current incident subjects or evidence are absent from the finished reports and their immutable exports; a separate report is required.');
+                    }
+                }
                 // Every opened report was finished: mark the case submitted
-                $case->submitted_on = \XF::$time;
-                $case->save();
+                if (!$case->submitted_on)
+                {
+                    $case->submitted_on = \XF::$time;
+                    $case->save();
+                }
 
                 // Finalize all incidents
                 foreach ($case->Incidents as $incident)
                 {
-                    $incident->finalized_on = \XF::$time;
-                    $incident->submitted_on = \XF::$time;
-                    $incident->save();
+                    if (!$incident->submitted_on)
+                    {
+                        // Submission bookkeeping is allowed after finalization,
+                        // while the entity's general finalized-edit guard stays
+                        // in force. Only this verified case's timestamps change.
+                        $this->app->db()->query('UPDATE xf_usips_ncmec_incident
+                            SET finalized_on = COALESCE(finalized_on, ?), submitted_on = ?
+                            WHERE incident_id = ? AND case_id = ? AND submitted_on IS NULL',
+                            [\XF::$time, \XF::$time, $incident->incident_id, $case->case_id]);
+                    }
                 }
             }
             else
@@ -187,6 +218,11 @@ class FinalizeCase extends AbstractJob
                     $existingReport = $submitter->getExistingReport();
                     if ($existingReport && $existingReport->ncmec_report_id && $existingReport->submitted_on)
                     {
+                        if ($submitter->countOutstandingEvidence() || $submitter->countUnacknowledgedContent())
+                        {
+                            return $this->haltSubmission($case, $logUserId,
+                                'New or unconfirmed evidence was associated after this report finished; it requires a separate report.');
+                        }
                         // Filed on an earlier run (resume). Don't ban, upload or
                         // export again: re-exporting would overwrite the
                         // preserved internal-data exports.
@@ -343,9 +379,8 @@ class FinalizeCase extends AbstractJob
 
                 case 'finish':
                     // Last check before the report is closed: a finished NCMEC
-                    // report can't take more files. Local copies are deleted
-                    // only after upload + fileinfo, so any left means unsent
-                    // evidence.
+                    // report can't take more files. Persisted upload/fileinfo
+                    // receipts determine whether evidence has been sent.
                     if (!empty($this->data['file_failures']))
                     {
                         return $this->haltSubmission($case, $logUserId, sprintf(
@@ -358,7 +393,7 @@ class FinalizeCase extends AbstractJob
                     if ($outstanding > 0)
                     {
                         return $this->haltSubmission($case, $logUserId, sprintf(
-                            '%d evidence file(s) are still held locally and were not confirmed sent to NCMEC.',
+                            '%d evidence file(s) were not confirmed sent to NCMEC.',
                             $outstanding
                         ));
                     }
@@ -385,13 +420,14 @@ class FinalizeCase extends AbstractJob
                     $remainingTime = $maxRunTime - (microtime(true) - $startTime);
                     if ($remainingTime < 1) $remainingTime = 1;
 
-                    $done = $submitter->deleteContent($remainingTime);
+                    $done = $submitter->deleteContent($remainingTime, $this->data['cleanup_cursor']);
 
                     if ($done)
                     {
                         // Move to next user
                         $this->data['current_user_index']++;
                         $this->data['state'] = 'content';
+                        $this->data['cleanup_cursor'] = null;
                     }
                     // Else stay in 'content' state and resume
                     break;
@@ -426,6 +462,7 @@ class FinalizeCase extends AbstractJob
             $this->data['state'] = ($this->data['phase'] === 'submit') ? 'init' : 'content';
             $this->data['last_data_id'] = 0;
             $this->data['file_failures'] = [];
+            $this->data['cleanup_cursor'] = null;
         }
 
         if (microtime(true) - $startTime > $maxRunTime)
@@ -443,6 +480,7 @@ class FinalizeCase extends AbstractJob
         $this->data['state'] = 'init';
         $this->data['last_data_id'] = 0;
         $this->data['file_failures'] = [];
+        $this->data['cleanup_cursor'] = null;
     }
 
     /**
@@ -477,9 +515,13 @@ class FinalizeCase extends AbstractJob
             // removed some other way: nothing is left to upload, so log it.
             foreach ($submitter->getMissingAttachmentSendState($missing) as $dataId => $sent)
             {
-                unset($this->data['file_failures'][$dataId]);
-                if (!$sent)
+                if ($sent)
                 {
+                    unset($this->data['file_failures'][$dataId]);
+                }
+                else
+                {
+                    $this->data['file_failures'][$dataId] = ($this->data['file_failures'][$dataId] ?? 0) + 1;
                     \XF::logError("NCMEC Case #{$this->data['case_id']}: evidence attachment data_id {$dataId} no longer exists locally and this report has no record of it being sent to NCMEC. It cannot be uploaded.");
                 }
             }

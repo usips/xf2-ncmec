@@ -87,6 +87,7 @@ class Setup extends AbstractSetup
             $table->addColumn('username', 'varchar', 50);
             $table->addPrimaryKey(['incident_id', 'data_id']);
             $table->addKey('user_id');
+            $table->addKey('data_id', 'ncmec_data_preservation');
         });
 
         $this->schemaManager()->createTable('xf_usips_ncmec_incident_content', function(Create $table)
@@ -107,6 +108,7 @@ class Setup extends AbstractSetup
             $table->addColumn('user_id', 'int');
             $table->addColumn('username', 'varchar', 50);
             $table->addPrimaryKey(['incident_id', 'user_id']);
+            $table->addKey('user_id', 'ncmec_user_preservation');
         });
 
         $this->schemaManager()->createTable('xf_usips_ncmec_report', function(Create $table)
@@ -120,6 +122,7 @@ class Setup extends AbstractSetup
             $table->addColumn('username', 'varchar', 50);
             $table->addColumn('subject_user_id', 'int');
             $table->addColumn('subject_username', 'varchar', 50);
+            $table->addColumn('subject_user_ids', 'mediumtext')->nullable();
             $table->addColumn('submitted_on', 'int')->nullable()->setDefault(null);
             $table->addPrimaryKey('report_id');
             $table->addUniqueKey(['ncmec_report_id']);
@@ -369,6 +372,42 @@ class Setup extends AbstractSetup
                 AND data_id IS NULL
                 AND supplemental_key IS NULL
         ");
+    }
+
+    public function upgrade1030300Step1()
+    {
+        if (!$this->schemaManager()->columnExists('xf_usips_ncmec_report', 'subject_user_ids'))
+        {
+            $this->schemaManager()->alterTable('xf_usips_ncmec_report', function(Alter $table)
+            {
+                // Historical combined reports have no reliable subject scope.
+                // Their receipts still count as sent, but retain the originals.
+                $table->addColumn('subject_user_ids', 'mediumtext')->nullable();
+            });
+        }
+        // Current locking preservation reads must address the held user/data
+        // directly instead of scanning and locking every incident association.
+        foreach (['xf_usips_ncmec_incident_user' => ['user_id', 'ncmec_user_preservation'],
+            'xf_usips_ncmec_incident_attachment_data' => ['data_id', 'ncmec_data_preservation']] as $name => [$column, $key])
+        {
+            $indexes = $this->db()->fetchAll("SHOW INDEX FROM `$name`");
+            $hasLeadingIndex = false;
+            foreach ($indexes as $index)
+            {
+                if ((int)$index['Seq_in_index'] === 1 && $index['Column_name'] === $column)
+                {
+                    $hasLeadingIndex = true;
+                    break;
+                }
+            }
+            if (!$hasLeadingIndex)
+            {
+                $this->schemaManager()->alterTable($name, function(Alter $table) use ($column, $key)
+                {
+                    $table->addKey($column, $key);
+                });
+            }
+        }
     }
 
     public function uninstall(array $stepParams = [])

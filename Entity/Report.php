@@ -16,6 +16,7 @@ use XF\Mvc\Entity\Structure;
  * @property string $username
  * @property int $subject_user_id
  * @property string $subject_username
+ * @property array|null $subject_user_ids - Immutable subjects captured before opening the report
  * @property int $submitted_on
  *
  * RELATIONS
@@ -51,6 +52,7 @@ class Report extends Entity
             'username' => ['type' => self::STR, 'maxLength' => 50, 'required' => true],
             'subject_user_id' => ['type' => self::UINT, 'required' => true],
             'subject_username' => ['type' => self::STR, 'maxLength' => 50, 'required' => true],
+            'subject_user_ids' => ['type' => self::JSON_ARRAY, 'nullable' => true, 'default' => null],
             'submitted_on' => ['type' => self::UINT, 'nullable' => true, 'default' => null],
         ];
         $structure->relations = [

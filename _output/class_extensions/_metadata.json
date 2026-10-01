@@ -26,6 +26,9 @@
     "XF-Entity-Attachment_USIPS-NCMEC-XF-Entity-Attachment.json": {
         "hash": "7aa224e80ddc1117bc32795666cbd75d"
     },
+    "XF-Entity-ConversationMaster_USIPS-NCMEC-XF-Entity-ConversationMaster.json": {
+        "hash": "fd28d175f1cf28d2000fc2f040d63a1c"
+    },
     "XF-Entity-Report_USIPS-NCMEC-XF-Entity-Report.json": {
         "hash": "745166b2a59ca8b335aa8c48cb42d82e"
     },

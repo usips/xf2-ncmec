@@ -10,8 +10,7 @@ class AttachmentData extends XFCP_AttachmentData
     {
         parent::_preDelete();
 
-        if ($this->usips_ncmec_incident_count > 0
-            || (new \USIPS\NCMEC\Preservation($this->db()))->isAttachmentDataPreserved((int)$this->data_id))
+        if ((new \USIPS\NCMEC\Preservation($this->db(), $this))->isAttachmentDataAndContentPreserved((int)$this->data_id))
         {
             $this->error(\XF::phrase('usips_ncmec_cannot_delete_preservation_required'));
         }

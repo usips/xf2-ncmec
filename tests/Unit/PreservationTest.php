@@ -59,6 +59,15 @@ class PreservationTest extends TestCase
                 $sql = preg_replace('/\s+LOCK IN SHARE MODE\s*$/i', '', $sql);
                 return $this->pdo->query($sql)->fetchAll(PDO::FETCH_COLUMN);
             }
+
+            public function fetchAll(string $sql, $params = []): array
+            {
+                $this->queries[] = $sql;
+                $sql = preg_replace('/\s+LOCK IN SHARE MODE\s*$/i', '', $sql);
+                $statement = $this->pdo->prepare($sql);
+                $statement->execute(is_array($params) ? $params : [$params]);
+                return $statement->fetchAll(PDO::FETCH_ASSOC);
+            }
         };
         $this->database = $database;
         $this->preservation = new Preservation($database);
@@ -135,6 +144,14 @@ class PreservationTest extends TestCase
     {
         $this->pdo->exec('INSERT INTO xf_usips_ncmec_incident_user VALUES (1, 2)');
         self::assertTrue($this->preservation->isAttachmentPreserved(1000, 2000, 'post', 101));
+    }
+
+    public function testDataDeletionPreservesIncidentContentEvenWithDifferentUploaderAndNoCount(): void
+    {
+        self::assertFalse($this->preservation->isAttachmentDataAndContentPreserved(2000));
+        $this->pdo->exec("INSERT INTO xf_usips_ncmec_incident_content VALUES (1, 'post', 101)");
+        self::assertTrue($this->preservation->isAttachmentDataAndContentPreserved(2000));
+        self::assertFalse($this->preservation->isAttachmentDataPreserved(2000));
     }
 
     public function testPreservedMessageAuthorPreservesItsAttachment(): void

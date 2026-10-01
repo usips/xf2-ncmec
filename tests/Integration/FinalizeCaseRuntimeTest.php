@@ -1,0 +1,217 @@
+<?php
+
+namespace USIPS\NCMEC\Tests\Integration;
+
+final class FinalizeCaseRuntimeTest extends RuntimeTestCase
+{
+    public function testActualJobCompletesThroughResumesWithoutCascadingWholeThreadEvidence(): void
+    {
+        $fixture = $this->caseFixture();
+        $thread = $this->thread($fixture);
+        $this->associateContent($fixture, 'post', $thread['post_id']);
+        $this->associateContent($fixture, 'thread', $thread['thread_id']);
+        $dataId = $this->evidence($fixture);
+
+        $states = $this->runJob($fixture['case_id']);
+        self::assertGreaterThan(5, count($states), 'The actual job must traverse serialized submission and cleanup chunks.');
+        self::assertContains('files', array_column($states, 'state'));
+        self::assertContains('content', array_column($states, 'state'));
+        self::assertSame(1, $this->client->submitCalls);
+        self::assertSame(1, $this->client->finishCalls);
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertSame('deleted', \XF::db()->fetchOne('SELECT discussion_state FROM xf_thread WHERE thread_id = ?', $thread['thread_id']));
+        self::assertSame(2, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_post WHERE thread_id = ?', $thread['thread_id']), 'First-post cleanup must keep unrelated replies.');
+        self::assertSame(2, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_content WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertSame(0, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        $this->assertNoStagedFilesRemain();
+    }
+
+    public function testActualJobFinishesSentEvidenceThatAnotherUnsubmittedIncidentMustRetain(): void
+    {
+        $fixture = $this->caseFixture();
+        $other = $this->caseFixture($fixture['user_id']);
+        $dataId = $this->evidence($fixture);
+        $this->associateEvidence($other, $dataId);
+        \XF::db()->update('xf_attachment_data', ['usips_ncmec_incident_count' => 2], 'data_id = ?', $dataId);
+
+        $this->runJob($fixture['case_id']);
+        self::assertSame(1, $this->client->finishCalls);
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $other['case_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $other['incident_id']));
+        self::assertSame(1, (int)$this->receipt($dataId)['file_details_submitted']);
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_attachment_data
+            WHERE incident_id = ? AND data_id = ?', [$other['incident_id'], $dataId]));
+        $this->assertNoStagedFilesRemain();
+    }
+
+    public function testLegacySingleReportWithoutCapturedSubjectsCompletesWhileRetainingEvidence(): void
+    {
+        $fixture = $this->caseFixture();
+        $this->singleReport($fixture);
+        $thread = $this->thread($fixture);
+        $this->associateContent($fixture, 'post', $thread['post_id']);
+        $dataId = $this->evidence($fixture);
+        $report = $this->submitter($fixture)->ensureReportOpened();
+        \XF::db()->update('xf_usips_ncmec_report', ['subject_user_ids' => null], 'report_id = ?', $report->report_id);
+        \XF::em()->clearEntityCache();
+
+        $this->runJob($fixture['case_id']);
+        self::assertSame(1, $this->client->submitCalls, 'The legacy opened report must keep its remote identity.');
+        self::assertSame(1, $this->client->finishCalls);
+        self::assertNull(\XF::db()->fetchOne('SELECT subject_user_ids FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertSame(1, (int)$this->receipt($dataId)['file_details_submitted']);
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_attachment_data
+            WHERE incident_id = ? AND data_id = ?', [$fixture['incident_id'], $dataId]));
+        self::assertSame('visible', \XF::db()->fetchOne('SELECT discussion_state FROM xf_thread WHERE thread_id = ?', $thread['thread_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_content WHERE incident_id = ?', $fixture['incident_id']));
+        $this->assertNoStagedFilesRemain();
+    }
+
+    public function testActualJobHaltsAtFinishWhenAnUnsentOriginalIsMissing(): void
+    {
+        $fixture = $this->caseFixture();
+        $dataId = $this->evidence($fixture, false);
+        \XF::db()->delete('xf_attachment_data', 'data_id = ?', $dataId);
+        \XF::em()->clearEntityCache();
+        $this->submitter($fixture)->ensureReportOpened();
+
+        $states = $this->runJob($fixture['case_id'], ['state' => 'finish', 'user_ids' => [$fixture['user_id']]]);
+        self::assertCount(1, $states);
+        self::assertSame(0, $this->client->finishCalls);
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE case_id = ?', $fixture['case_id']));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT finalized_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+    }
+
+    public function testResumeOfAlreadyFinishedReportSkipsUploadsAndExportsAndCompletesCleanup(): void
+    {
+        $fixture = $this->caseFixture();
+        $thread = $this->thread($fixture);
+        $this->associateContent($fixture, 'post', $thread['post_id']);
+        $submitter = $this->submitter($fixture);
+        $report = $submitter->ensureReportOpened();
+        $submitter->exportUserData();
+        $submitter->exportContentType('post');
+        $submitter->finishReport();
+        $path = 'internal-data://ncmec/report_' . $report->report_id . '/posts.json';
+        $before = \XF::app()->fs()->read($path);
+        $this->client = new FakeNcmecClient();
+
+        $this->runJob($fixture['case_id']);
+        self::assertSame(0, $this->client->submitCalls);
+        self::assertSame(0, $this->client->uploadCalls);
+        self::assertSame(0, $this->client->detailCalls);
+        self::assertSame(0, $this->client->finishCalls);
+        self::assertSame($before, \XF::app()->fs()->read($path));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertSame('deleted', \XF::db()->fetchOne('SELECT discussion_state FROM xf_thread WHERE thread_id = ?', $thread['thread_id']));
+        self::assertSame(2, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_post WHERE thread_id = ?', $thread['thread_id']));
+    }
+
+    public function testResumeOfFinishedReportHaltsWhenNewEvidenceHasNoReceipt(): void
+    {
+        $fixture = $this->caseFixture();
+        $oldDataId = $this->evidence($fixture);
+        $submitter = $this->submitter($fixture);
+        $report = $submitter->ensureReportOpened();
+        $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $oldDataId)], 1);
+        $submitter->exportUserData();
+        $submitter->finishReport();
+        $finishedReport = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id);
+        $archive = 'internal-data://ncmec/report_' . $report->report_id . '/users.json';
+        $before = \XF::app()->fs()->read($archive);
+
+        $newDataId = $this->evidence($fixture);
+        \XF::em()->clearEntityCache();
+        $this->client = new FakeNcmecClient();
+        $states = $this->runJob($fixture['case_id']);
+
+        self::assertCount(1, $states, 'The finished report must halt before acknowledging new evidence.');
+        self::assertSame(0, $this->client->submitCalls);
+        self::assertSame(0, $this->client->uploadCalls);
+        self::assertSame(0, $this->client->detailCalls);
+        self::assertSame(0, $this->client->finishCalls);
+        self::assertSame($finishedReport, \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertSame($before, \XF::app()->fs()->read($archive));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT finalized_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT finalized_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $newDataId));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_attachment_data
+            WHERE incident_id = ? AND data_id = ?', [$fixture['incident_id'], $newDataId]));
+        self::assertSame(0, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_report_file WHERE report_id = ? AND data_id = ?', [$report->report_id, $newDataId]));
+        self::assertSame(1, (int)$this->receipt($oldDataId)['file_details_submitted']);
+    }
+
+    public function testResumeOfFinishedReportHaltsForLateTextOnlyAssociationWithoutManifestMembership(): void
+    {
+        $fixture = $this->caseFixture();
+        $thread = $this->thread($fixture);
+        \XF::db()->update('xf_post', ['user_id' => $fixture['user_id']], 'post_id = ?', $thread['reply_id']);
+        $this->associateContent($fixture, 'post', $thread['post_id']);
+        $submitter = $this->submitter($fixture);
+        $report = $submitter->ensureReportOpened();
+        $submitter->exportContentType('post');
+        $submitter->finishReport();
+        $finishedReport = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id);
+        $archive = 'internal-data://ncmec/report_' . $report->report_id . '/posts.json';
+        $manifest = 'internal-data://ncmec/report_' . $report->report_id . '/posts.manifest.jsonl';
+        $archiveBefore = \XF::app()->fs()->read($archive);
+        $manifestBefore = \XF::app()->fs()->read($manifest);
+
+        $this->associateContent($fixture, 'post', $thread['reply_id']);
+        \XF::em()->clearEntityCache();
+        self::assertSame(0, $this->submitter($fixture)->countOutstandingEvidence(), 'This late evidence has no attachment files.');
+        self::assertSame(1, $this->submitter($fixture)->countUnacknowledgedContent());
+        $this->client = new FakeNcmecClient();
+        $states = $this->runJob($fixture['case_id']);
+
+        self::assertCount(1, $states);
+        self::assertSame(0, $this->client->submitCalls);
+        self::assertSame(0, $this->client->uploadCalls);
+        self::assertSame(0, $this->client->detailCalls);
+        self::assertSame(0, $this->client->finishCalls);
+        self::assertSame($finishedReport, \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertSame($archiveBefore, \XF::app()->fs()->read($archive));
+        self::assertSame($manifestBefore, \XF::app()->fs()->read($manifest));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_incident WHERE incident_id = ?', $fixture['incident_id']));
+        self::assertSame('visible', \XF::db()->fetchOne('SELECT message_state FROM xf_post WHERE post_id = ?', $thread['reply_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$fixture['incident_id'], 'post', $thread['reply_id']]));
+    }
+
+    public function testSupplementalFileinfoFailureLeavesReportOpenAndResumeReusesExportReceipt(): void
+    {
+        $fixture = $this->caseFixture();
+        $this->client->failSupplementalDetails = 1;
+        $this->runJob($fixture['case_id']);
+        self::assertSame(0, $this->client->finishCalls);
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        $report = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report WHERE case_id = ?', $fixture['case_id']);
+        self::assertGreaterThan(0, (int)$report['ncmec_report_id']);
+        self::assertNull($report['submitted_on']);
+        $usersReceipt = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_report_file WHERE report_id = ? AND supplemental_key = ?', [$report['report_id'], 'users.json']);
+        self::assertNotSame('', (string)$usersReceipt['ncmec_file_id']);
+        self::assertSame(0, (int)$usersReceipt['file_details_submitted']);
+        $archive = 'internal-data://ncmec/report_' . $report['report_id'] . '/users.json';
+        $before = \XF::app()->fs()->read($archive);
+
+        $this->runJob($fixture['case_id']);
+        self::assertSame(1, $this->client->submitCalls, 'A resumed open report must reuse the original remote report ID.');
+        self::assertSame(1, $this->client->finishCalls);
+        self::assertSame($before, \XF::app()->fs()->read($archive), 'A retry must preserve the bytes already uploaded.');
+        self::assertSame($usersReceipt['ncmec_file_id'], \XF::db()->fetchOne('SELECT ncmec_file_id FROM xf_usips_ncmec_report_file WHERE file_id = ?', $usersReceipt['file_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT file_details_submitted FROM xf_usips_ncmec_report_file WHERE file_id = ?', $usersReceipt['file_id']));
+        self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_case WHERE case_id = ?', $fixture['case_id']));
+        $this->assertNoStagedFilesRemain();
+    }
+}

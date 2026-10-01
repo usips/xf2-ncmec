@@ -11,14 +11,20 @@ class Preservation
 {
     /** @var \XF\Db\AbstractAdapter */
     protected $db;
+    private ?SubmissionCleanup $submissionCleanup;
 
-    public function __construct($db)
+    public function __construct($db, ?\XF\Mvc\Entity\Entity $entity = null)
     {
         $this->db = $db;
+        $this->submissionCleanup = $entity ? SubmissionCleanup::forEntity($entity) : null;
     }
 
     public function isUserPreserved(int $userId): bool
     {
+        if ($this->submissionCleanup)
+        {
+            return $this->submissionCleanup->hasOtherUserHold($userId);
+        }
         return $userId > 0 && $this->exists('
             SELECT 1
             FROM xf_usips_ncmec_incident_user
@@ -29,6 +35,10 @@ class Preservation
 
     public function isContentPreserved(string $contentType, int $contentId): bool
     {
+        if ($this->submissionCleanup)
+        {
+            return $this->submissionCleanup->hasOtherContentHold($contentType, $contentId);
+        }
         return $contentId > 0 && $this->exists('
             SELECT 1
             FROM xf_usips_ncmec_incident_content
@@ -42,6 +52,10 @@ class Preservation
         if ($dataId <= 0)
         {
             return false;
+        }
+        if ($this->submissionCleanup)
+        {
+            return $this->submissionCleanup->hasOtherAttachmentDataHold($dataId);
         }
 
         // Check both the denormalized count and the source association, so a
@@ -89,6 +103,24 @@ class Preservation
         ');
     }
 
+    public function isAttachmentDataAndContentPreserved(int $dataId): bool
+    {
+        if ($this->isAttachmentDataPreserved($dataId))
+        {
+            return true;
+        }
+        foreach ($this->db->fetchAll('SELECT attachment_id, content_type, content_id FROM xf_attachment
+            WHERE data_id = ? LOCK IN SHARE MODE', $dataId) as $attachment)
+        {
+            if ($this->isAttachmentPreserved((int)$attachment['attachment_id'], $dataId,
+                $attachment['content_type'], (int)$attachment['content_id']))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public function isAttachmentPreserved(int $attachmentId, int $dataId, string $contentType, int $contentId): bool
     {
         if ($this->isAttachmentDataPreserved($dataId)
@@ -100,6 +132,13 @@ class Preservation
 
         if ($contentType === 'post')
         {
+            if ($this->submissionCleanup)
+            {
+                $post = $this->db->fetchRow('SELECT user_id, thread_id FROM xf_post
+                    WHERE post_id = ? LOCK IN SHARE MODE', $contentId);
+                return $post && ($this->isUserPreserved((int)$post['user_id'])
+                    || $this->hasParentParticipantHold('thread', (int)$post['thread_id']));
+            }
             // Preserve attachments to a preserved author's post, and legacy
             // thread incident associations whose evidence includes the post.
             return $this->exists('
@@ -120,6 +159,13 @@ class Preservation
 
         if ($contentType === 'conversation_message')
         {
+            if ($this->submissionCleanup)
+            {
+                $message = $this->db->fetchRow('SELECT user_id, conversation_id FROM xf_conversation_message
+                    WHERE message_id = ? LOCK IN SHARE MODE', $contentId);
+                return $message && ($this->isUserPreserved((int)$message['user_id'])
+                    || $this->hasParentParticipantHold('conversation', (int)$message['conversation_id']));
+            }
             return $this->exists('
                 SELECT 1 FROM xf_conversation_message AS message
                 INNER JOIN xf_usips_ncmec_incident_user AS incident_user
@@ -130,6 +176,97 @@ class Preservation
         }
 
         return false;
+    }
+
+    public function isContentAndParentPreserved(string $type, int $id): bool
+    {
+        if ($this->isContentPreserved($type, $id))
+        {
+            return true;
+        }
+        if ($type === 'post')
+        {
+            $parentId = (int)$this->db->fetchOne('SELECT thread_id FROM xf_post WHERE post_id = ? LOCK IN SHARE MODE', $id);
+            return $parentId > 0 && $this->hasParentParticipantHold('thread', $parentId);
+        }
+        if ($type === 'conversation_message')
+        {
+            $parentId = (int)$this->db->fetchOne('SELECT conversation_id FROM xf_conversation_message
+                WHERE message_id = ? LOCK IN SHARE MODE', $id);
+            return $parentId > 0 && $this->hasParentParticipantHold('conversation', $parentId);
+        }
+        return false;
+    }
+
+    private function hasParentParticipantHold(string $type, int $id): bool
+    {
+        if ($this->isContentPreserved($type, $id))
+        {
+            return true;
+        }
+        $sources = $type === 'thread'
+            ? [['xf_thread', 'user_id', 'thread_id'], ['xf_post', 'user_id', 'thread_id']]
+            : [['xf_conversation_master', 'user_id', 'conversation_id'], ['xf_conversation_recipient', 'user_id', 'conversation_id'],
+                ['xf_conversation_user', 'owner_user_id', 'conversation_id'], ['xf_conversation_message', 'user_id', 'conversation_id']];
+        foreach ($sources as [$table, $column, $parent])
+        {
+            foreach ($this->db->fetchAllColumn("SELECT DISTINCT $column FROM $table WHERE $parent = ?
+                AND $column > 0 LOCK IN SHARE MODE", $id) as $userId)
+            {
+                if ($this->isUserPreserved((int)$userId))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public function isConversationPreserved(int $conversationId): bool
+    {
+        if ($conversationId <= 0)
+        {
+            return false;
+        }
+        if ($this->isContentPreserved('conversation', $conversationId))
+        {
+            return true;
+        }
+        foreach ([['xf_conversation_master', 'user_id'], ['xf_conversation_recipient', 'user_id'],
+            ['xf_conversation_user', 'owner_user_id'], ['xf_conversation_message', 'user_id']] as [$table, $column])
+        {
+            if ($this->exists("SELECT 1 FROM $table AS participant
+                INNER JOIN xf_usips_ncmec_incident_user AS incident_user
+                    ON incident_user.user_id = participant.$column
+                WHERE participant.conversation_id = ? AND participant.$column > 0 LIMIT 1", $conversationId))
+            {
+                return true;
+            }
+        }
+        if ($this->exists("SELECT 1 FROM xf_conversation_message AS message
+            INNER JOIN xf_usips_ncmec_incident_content AS content
+                ON content.content_type = 'conversation_message' AND content.content_id = message.message_id
+            WHERE message.conversation_id = ? LIMIT 1", $conversationId))
+        {
+            return true;
+        }
+        return $this->exists("SELECT 1 FROM xf_conversation_message AS message
+            INNER JOIN xf_attachment AS attachment ON attachment.content_type = 'conversation_message'
+                AND attachment.content_id = message.message_id
+            LEFT JOIN xf_attachment_data AS data ON data.data_id = attachment.data_id
+            WHERE message.conversation_id = ? AND (
+                data.usips_ncmec_incident_count > 0 OR EXISTS (
+                    SELECT 1 FROM xf_usips_ncmec_incident_attachment_data AS incident_data
+                    WHERE incident_data.data_id = attachment.data_id
+                ) OR EXISTS (
+                    SELECT 1 FROM xf_usips_ncmec_incident_content AS content
+                    WHERE (content.content_type = 'attachment' AND content.content_id = attachment.attachment_id)
+                        OR (content.content_type = 'attachment_data' AND content.content_id = attachment.data_id)
+                ) OR EXISTS (
+                    SELECT 1 FROM xf_usips_ncmec_incident_user AS incident_user
+                    WHERE incident_user.user_id = data.user_id AND data.user_id > 0
+                )
+            ) LIMIT 1", $conversationId);
     }
 
     protected function exists(string $sql, $params): bool

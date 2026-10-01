@@ -21,12 +21,17 @@ class Listener
             return;
         }
 
-        $preservation = new Preservation($entity->db());
         $primaryKey = $entity->getIdentifierValues();
         $contentId = count($primaryKey) === 1 ? (int)reset($primaryKey) : 0;
+        $userId = isset($entity->user_id) ? (int)$entity->user_id : 0;
+        if (!$contentId && $userId <= 0)
+        {
+            return;
+        }
+        $preservation = new Preservation($entity->db(), $entity);
         $preserved = ($contentType === 'thread' && $preservation->isThreadPreserved($contentId))
             || ($contentId && $preservation->isContentPreserved($contentType, $contentId))
-            || (isset($entity->user_id) && $preservation->isUserPreserved((int)$entity->user_id));
+            || $preservation->isUserPreserved($userId);
 
         if ($preserved)
         {
