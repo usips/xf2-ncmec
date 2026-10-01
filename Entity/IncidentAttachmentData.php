@@ -76,16 +76,20 @@ class IncidentAttachmentData extends Entity
 
     protected function _preDelete()
     {
+        parent::_preDelete();
+
         if ($this->Incident && $this->Incident->finalized_on)
         {
             $this->error(\XF::phrase('usips_ncmec_incident_finalized_cannot_delete'));
         }
+    }
 
+    protected function _postDelete()
+    {
         parent::_postDelete();
-        
+
         /** @var \USIPS\NCMEC\Service\Incident\AttachmentManager $attachmentManager */
         $attachmentManager = \XF::app()->service('USIPS\NCMEC:Incident\AttachmentManager');
         $attachmentManager->updateIncidentCount($this->data_id);
-
     }
 }

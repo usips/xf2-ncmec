@@ -1,0 +1,6 @@
+{
+    "from_class": "XF\\Repository\\AttachmentRepository",
+    "to_class": "USIPS\\NCMEC\\XF\\Repository\\AttachmentRepository",
+    "execute_order": 10,
+    "active": true
+}

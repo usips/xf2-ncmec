@@ -44,6 +44,9 @@
     "XF-Pub-Controller-ReportController_USIPS-NCMEC-XF-Pub-Controller-ReportController.json": {
         "hash": "d8f998ceecea9cdc64a1082cb117972f"
     },
+    "XF-Repository-AttachmentRepository_USIPS-NCMEC-XF-Repository-AttachmentRepository.json": {
+        "hash": "508c210babd5aecadf8ed2a3a2367306"
+    },
     "XF-Repository-ChangeLogRepository_USIPS-NCMEC-XF-Repository-ChangeLog.json": {
         "hash": "74fb2ea519a15e023898fe181b11ec8f"
     },

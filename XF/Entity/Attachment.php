@@ -6,6 +6,18 @@ use XF\Mvc\Entity\Structure;
 
 class Attachment extends XFCP_Attachment
 {
+    protected function _preDelete()
+    {
+        parent::_preDelete();
+
+        if ((new \USIPS\NCMEC\Preservation($this->db()))->isAttachmentPreserved(
+            (int)$this->attachment_id, (int)$this->data_id, (string)$this->content_type, (int)$this->content_id
+        ))
+        {
+            $this->error(\XF::phrase('usips_ncmec_cannot_delete_preservation_required'));
+        }
+    }
+
     public static function getStructure(Structure $structure)
     {
         $structure = parent::getStructure($structure);

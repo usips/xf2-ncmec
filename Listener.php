@@ -13,41 +13,34 @@ class Listener
      */
     protected static $incidentContentIds = null;
 
-    /**
-     * Per-request cache of preserved user IDs.
-     * null = not loaded yet.
-     * @var array|null
-     */
-    protected static $preservedUserIds = null;
-
     public static function entityPreDelete(Entity $entity)
     {
-        if (isset($entity->user_id) && $entity->user_id && $entity->getEntityContentType())
+        $contentType = $entity->getEntityContentType();
+        if (!$contentType)
         {
-            if (self::isUserPreserved($entity->user_id))
-            {
-                $entity->error(\XF::phrase('usips_ncmec_cannot_delete_preservation_required'));
-            }
+            return;
+        }
+
+        $preservation = new Preservation($entity->db());
+        $primaryKey = $entity->getIdentifierValues();
+        $contentId = count($primaryKey) === 1 ? (int)reset($primaryKey) : 0;
+        $preserved = ($contentType === 'thread' && $preservation->isThreadPreserved($contentId))
+            || ($contentId && $preservation->isContentPreserved($contentType, $contentId))
+            || (isset($entity->user_id) && $preservation->isUserPreserved((int)$entity->user_id));
+
+        if ($preserved)
+        {
+            $entity->error(\XF::phrase('usips_ncmec_cannot_delete_preservation_required'));
         }
     }
 
     /**
-     * Check if a user is preserved, using a per-request cache to avoid
-     * a DB query on every entity deletion.
+     * Any incident preserves its users, including incidents not yet submitted.
+     * Re-read each time so associations added in this request take effect.
      */
     public static function isUserPreserved(int $userId): bool
     {
-        if (self::$preservedUserIds === null)
-        {
-            self::$preservedUserIds = \XF::db()->fetchAllKeyed("
-                SELECT DISTINCT iu.user_id
-                FROM xf_usips_ncmec_incident_user AS iu
-                INNER JOIN xf_usips_ncmec_incident AS i ON (iu.incident_id = i.incident_id)
-                WHERE i.submitted_on IS NOT NULL
-            ", 'user_id');
-        }
-
-        return isset(self::$preservedUserIds[$userId]);
+        return (new Preservation(\XF::db()))->isUserPreserved($userId);
     }
 
     public static function finderSetup(\XF\Mvc\Entity\Finder $finder)
@@ -157,6 +150,5 @@ class Listener
     public static function clearCache()
     {
         self::$incidentContentIds = null;
-        self::$preservedUserIds = null;
     }
 }

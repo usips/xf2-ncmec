@@ -61,6 +61,7 @@ namespace USIPS\NCMEC\XF\Pub\Controller
 
 namespace USIPS\NCMEC\XF\Repository
 {
+	class XFCP_AttachmentRepository extends \XF\Repository\AttachmentRepository {}
 	class XFCP_ChangeLog extends \XF\Repository\ChangeLogRepository {}
 	class XFCP_ConversationMessage extends \XF\Repository\ConversationMessage {}
 	class XFCP_Ip extends \XF\Repository\IpRepository {}
