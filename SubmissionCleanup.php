@@ -91,7 +91,7 @@ class SubmissionCleanup
         {
             $db = $this->app->db();
             $dataId = (int)$data->data_id;
-            $receipt = $db->fetchOne('SELECT 1 FROM xf_usips_ncmec_report_file
+            $receipt = $db->fetchRow('SELECT attachment_snapshot FROM xf_usips_ncmec_report_file
                 WHERE report_id = ? AND case_id = ? AND ncmec_report_id = ? AND data_id = ?
                     AND ncmec_file_id IS NOT NULL AND ncmec_file_id <> \'\'
                     AND file_details_submitted = 1 LIMIT 1 LOCK IN SHARE MODE',
@@ -106,8 +106,10 @@ class SubmissionCleanup
                 throw new \RuntimeException('NCMEC evidence cleanup requires a persisted upload and fileinfo receipt for this report.');
             }
             $currentData = ContentExport::readEntity($data);
-            if (!$currentData || !ContentExport::matchesEntity($data, $currentData))
+            if (!$receipt['attachment_snapshot'] || !$currentData || !ContentExport::matchesEntity($data, $currentData)
+                || !hash_equals($receipt['attachment_snapshot'], ContentExport::fingerprint($currentData)))
             {
+                \XF::logError("NCMEC Report #{$this->report->report_id}: retaining attachment data_id {$dataId} because its source changed or disappeared after upload, or the historical receipt has no source snapshot. Review the retained source and its remote receipt before retrying cleanup.");
                 return 'retained';
             }
 
@@ -164,6 +166,7 @@ class SubmissionCleanup
             {
                 // A same-type export does not authorize later associations,
                 // later subjects or content edited after that exact snapshot.
+                \XF::logError("NCMEC Report #{$this->report->report_id}: retaining {$type} #{$contentId} because its current source or association is absent from the immutable export. Submit changed or later evidence in a separate report before reviewing this retained association.");
                 return 'retained';
             }
 
@@ -185,6 +188,7 @@ class SubmissionCleanup
                 {
                     $this->app->service('XF:Thread\\Deleter', $thread)->delete('soft', '[ncmec-submitted]');
                 }
+                \XF::logError("NCMEC Report #{$this->report->report_id}: retaining {$type} #{$contentId} and its thread because the incident export does not authorize deleting unrelated replies, votes or children. The thread is hidden where possible; review its retained content separately.");
                 return 'retained';
             }
             if (!$entity instanceof \XF\Entity\Post && !$entity instanceof \XF\Entity\ConversationMessage)
@@ -224,14 +228,15 @@ class SubmissionCleanup
                 FROM xf_usips_ncmec_report AS report
                 INNER JOIN xf_usips_ncmec_case AS case_file ON case_file.case_id = report.case_id
                 WHERE report.report_id = ? FOR UPDATE', $this->report->report_id);
-            if (!$report || !(int)$report['ncmec_report_id'])
+            if (!$report || !(int)$report['ncmec_report_id'] || !$report['submitted_on'] || !$report['files_verified'])
             {
-                throw new \RuntimeException('NCMEC cleanup requires an opened, persisted report.');
+                throw new \RuntimeException('NCMEC cleanup requires a persisted, finished report with a verified file list.');
             }
             $this->caseId = (int)$report['case_id'];
             $this->reportState = $report;
             if ($report['subject_user_ids'] === null && $report['reported_person_id'])
             {
+                \XF::logError("NCMEC Report #{$this->report->report_id}: retaining evidence because the historical combined report has no reliable subject scope. Review its API log and source associations before any cleanup.");
                 $db->commit();
                 return 'retained';
             }

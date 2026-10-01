@@ -7,6 +7,35 @@ use XF\Mvc\Entity\Entity;
 /** Exact source snapshots that accompany the immutable submitted JSON archive. */
 class ContentExport
 {
+    /** Confirm source absence with a current read, rather than a cached miss. */
+    public static function sourceMissing(\XF\App $app, array $association): bool
+    {
+        $type = (string)$association['content_type'];
+        $entityName = $app->getContentTypeEntity($type, false);
+        if (!$entityName)
+        {
+            throw new \RuntimeException('Cannot confirm absence for an unsupported NCMEC content type.');
+        }
+        $structure = $app->em()->getEntityStructure($entityName);
+        $primaryKey = $structure->primaryKey;
+        if (!is_string($primaryKey) || !preg_match('/^[a-zA-Z0-9_]+$/D', $primaryKey)
+            || !preg_match('/^[a-zA-Z0-9_]+$/D', $structure->table))
+        {
+            throw new \RuntimeException('Cannot confirm absence for an unsupported NCMEC source identifier.');
+        }
+        $row = $app->db()->fetchRow('SELECT * FROM `' . $structure->table . '` WHERE `' . $primaryKey
+            . '` = ? LOCK IN SHARE MODE', (int)$association['content_id']);
+        if (!$row)
+        {
+            return true;
+        }
+        // Legacy thread associations export their first post. A surviving
+        // thread shell is not proof that the first post could be exported.
+        return $type === 'thread' && !empty($row['first_post_id'])
+            && !$app->db()->fetchOne('SELECT post_id FROM xf_post WHERE post_id = ? LOCK IN SHARE MODE',
+                (int)$row['first_post_id']);
+    }
+
     public static function readEntity(Entity $entity): ?array
     {
         $structure = $entity->structure();
@@ -110,7 +139,29 @@ class ContentExport
 
     public static function containsAssociation(\XF\App $app, int $reportId, array $association, ?string $fingerprint = null): bool
     {
-        $path = 'internal-data://ncmec/report_' . $reportId . '/' . $association['content_type'] . 's.manifest.jsonl';
+        $exportName = $association['content_type'] . 's';
+        $prefix = 'internal-data://ncmec/report_' . $reportId . '/' . $exportName;
+        if (self::containsInManifest($app, $prefix . '.manifest.jsonl', $association, $fingerprint))
+        {
+            return true;
+        }
+        if ($fingerprint !== null)
+        {
+            // A supplemental missing-source record can never authorize deletion.
+            return false;
+        }
+        $receipt = $app->db()->fetchOne('SELECT 1 FROM xf_usips_ncmec_report_file AS file
+            INNER JOIN xf_usips_ncmec_report AS report ON report.report_id = file.report_id
+            WHERE file.report_id = ? AND file.case_id = report.case_id AND file.ncmec_report_id = report.ncmec_report_id
+                AND file.supplemental_key = ? AND file.ncmec_file_id IS NOT NULL AND file.ncmec_file_id <> \'\'
+                AND file.file_details_submitted = 1 LIMIT 1 LOCK IN SHARE MODE',
+            [$reportId, $exportName . '.missing.json']);
+        return $receipt && $app->fs()->has($prefix . '.missing.json')
+            && self::containsInManifest($app, $prefix . '.missing.manifest.jsonl', $association, null);
+    }
+
+    private static function containsInManifest(\XF\App $app, string $path, array $association, ?string $fingerprint): bool
+    {
         if (!$app->fs()->has($path))
         {
             return false;
@@ -128,10 +179,20 @@ class ContentExport
                 if ((int)$record['incident_id'] === (int)$association['incident_id']
                     && (int)$record['content_id'] === (int)$association['content_id']
                     && (int)$record['user_id'] === (int)$association['user_id']
-                    && $record['content_type'] === $association['content_type']
-                    && ($fingerprint === null || hash_equals($record['snapshot'], $fingerprint)))
+                    && $record['content_type'] === $association['content_type'])
                 {
-                    return true;
+                    if (($record['source_status'] ?? 'exported') === 'missing')
+                    {
+                        // Missing-source metadata acknowledges the unavailable
+                        // evidence, never a content snapshot. It cannot authorize
+                        // deletion or acknowledge an original that reappears.
+                        return $fingerprint === null && ($record['snapshot'] ?? null) === null
+                            && isset($record['association_snapshot'])
+                            && hash_equals($record['association_snapshot'], self::fingerprint($association))
+                            && self::sourceMissing($app, $association);
+                    }
+                    return $fingerprint === null || (is_string($record['snapshot'] ?? null)
+                        && hash_equals($record['snapshot'], $fingerprint));
                 }
             }
             return false;

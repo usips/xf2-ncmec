@@ -7,7 +7,7 @@ if (getenv('HB_AUTO_PRUNE_INTEGRATION') !== '1')
     throw new RuntimeException('Set HB_AUTO_PRUNE_INTEGRATION=1 for disposable database integration tests.');
 }
 $acknowledgedDatabase = (string)getenv('HB_AUTO_PRUNE_TEST_DB');
-if (!in_array($acknowledgedDatabase, ['xf_prune_review'], true))
+if (!in_array($acknowledgedDatabase, ['xf_prune_review', 'xf_prune_review2'], true))
 {
     throw new RuntimeException('HB_AUTO_PRUNE_TEST_DB must name an allowlisted disposable test database.');
 }

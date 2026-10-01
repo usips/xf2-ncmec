@@ -114,6 +114,20 @@ Users can report suspected CSEM using the standard report function with emergenc
 4. Submit reports to NCMEC CyberTipline
 5. Track submitted reports and maintain compliance records
 
+## Submission completion and retained evidence
+
+Upload and file-information receipts do not authorize removing local evidence. Originals remain until the report has a persisted successful `/finish`, its returned file list is verified, and cleanup passes the current preservation checks. An attachment also needs the persisted snapshot captured for its upload to match its current row. Upload staging refreshes stale cached entities before taking that snapshot.
+
+A successful `/finish` is recorded before checking the returned file list. A verification mismatch is logged and retains originals; it does not erase the successful submission or cause another `/finish` on resume. The 1.3.4 migration adds `files_verified` and upload snapshots without backfilling unverifiable historical records. An old submitted timestamp alone cannot authorize cleanup.
+
+Missing legacy source content is exported explicitly as unavailable association metadata, with `content_exported=false`. It is never represented as an exported copy of the missing content, and the metadata cannot authorize deletion if an original later reappears. An unfinished report whose immutable primary export omitted a missing association can receive a separately acknowledged `<type>s.missing.json` supplement. The primary archive remains unchanged.
+
+Closed historical reports cannot accept that supplement. Historical exports without a manifest also cannot prove which still-existing rows were exported. Those cases require operator review and, where evidence is unreported, a separate report. Changed sources, independent holds and threads containing unrelated participants or descendants remain retained and logged for review; the report workflow does not grant permission to delete them. One subject requiring a separate report no longer prevents independent subjects' reports from progressing, although the case remains unsubmitted while its acknowledgement checks fail.
+
+Preservation checks continue to use indexed current reads and shared locks. The change does not remove those guards or establish their production performance cost.
+
+Validation on 2026-10-01 passed 105 pure tests (470 assertions) and 30 actual Submitter/FinalizeCase runtime tests (888 assertions) against an isolated disposable XenForo database. Fake API responses covered expired unfinished reports, finish verification failure, immutable missing-source supplements, stale attachment caches and independent subjects. No real NCMEC report was submitted.
+
 ## Technical Notes
 
 - Incidents can be created manually or automatically through the flagging system

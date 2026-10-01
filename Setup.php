@@ -124,6 +124,7 @@ class Setup extends AbstractSetup
             $table->addColumn('subject_username', 'varchar', 50);
             $table->addColumn('subject_user_ids', 'mediumtext')->nullable();
             $table->addColumn('submitted_on', 'int')->nullable()->setDefault(null);
+            $table->addColumn('files_verified', 'tinyint', 1)->setDefault(0);
             $table->addPrimaryKey('report_id');
             $table->addUniqueKey(['ncmec_report_id']);
             $table->addKey(['case_id']);
@@ -144,6 +145,7 @@ class Setup extends AbstractSetup
             $table->addColumn('publicly_available', 'tinyint', 1)->setDefault(0);
             $table->addColumn('ip_capture_event', 'varbinary', 16)->setDefault('');
             $table->addColumn('data_id', 'int')->unsigned()->nullable()->setDefault(null);
+            $table->addColumn('attachment_snapshot', 'varchar', 64)->nullable()->setDefault(null);
             $table->addColumn('supplemental_key', 'varchar', 100)->nullable()->setDefault(null);
             $table->addColumn('file_details_submitted', 'tinyint', 1)->setDefault(0);
             $table->addPrimaryKey('file_id');
@@ -407,6 +409,26 @@ class Setup extends AbstractSetup
                     $table->addKey($column, $key);
                 });
             }
+        }
+    }
+
+    public function upgrade1030400Step1()
+    {
+        if (!$this->schemaManager()->columnExists('xf_usips_ncmec_report', 'files_verified'))
+        {
+            $this->schemaManager()->alterTable('xf_usips_ncmec_report', function(Alter $table)
+            {
+                // An old submitted timestamp cannot prove that its finish file
+                // list was checked. Preserve those originals for review.
+                $table->addColumn('files_verified', 'tinyint', 1)->setDefault(0);
+            });
+        }
+        if (!$this->schemaManager()->columnExists('xf_usips_ncmec_report_file', 'attachment_snapshot'))
+        {
+            $this->schemaManager()->alterTable('xf_usips_ncmec_report_file', function(Alter $table)
+            {
+                $table->addColumn('attachment_snapshot', 'varchar', 64)->nullable()->setDefault(null);
+            });
         }
     }
 

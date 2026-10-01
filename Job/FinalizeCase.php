@@ -17,7 +17,7 @@ class FinalizeCase extends AbstractJob
         'case_id' => 0,
         'user_ids' => [],
         'current_user_index' => 0,
-        'state' => 'init', // init, ban, report, files, export_user, export_content_init, export_content_loop, finish, content
+        'state' => 'init', // init, ban, report, files, export_user, export_content_init, export_content_loop, finish, attachments, content
         'phase' => 'submit', // submit, cleanup
         'content_types' => [],
         'content_type_index' => 0,
@@ -26,6 +26,8 @@ class FinalizeCase extends AbstractJob
         'processed_files' => 0,
         'file_failures' => [], // data_id => failed attempts, for the current subject
         'cleanup_cursor' => null,
+        'attachment_cleanup_cursor' => null,
+        'deferred_subjects' => [], // subjects requiring separate evidence/review; independent reports still run
     ];
 
     public function run($maxRunTime)
@@ -77,8 +79,9 @@ class FinalizeCase extends AbstractJob
                 // Switch to cleanup phase
                 $this->data['phase'] = 'cleanup';
                 $this->data['current_user_index'] = 0;
-                $this->data['state'] = 'content';
+                $this->data['state'] = 'attachments';
                 $this->data['cleanup_cursor'] = null;
+                $this->data['attachment_cleanup_cursor'] = null;
                 return $this->resume();
             }
 
@@ -199,7 +202,7 @@ class FinalizeCase extends AbstractJob
             {
                 // User missing, skip
                 $this->data['current_user_index']++;
-                $this->data['state'] = ($this->data['phase'] === 'submit') ? 'init' : 'content';
+                $this->data['state'] = ($this->data['phase'] === 'submit') ? 'init' : 'attachments';
                 return $this->resume();
             }
             $submitterSubjects = $user;
@@ -221,7 +224,7 @@ class FinalizeCase extends AbstractJob
                         if ($submitter->countOutstandingEvidence() || $submitter->countUnacknowledgedContent())
                         {
                             return $this->haltSubmission($case, $logUserId,
-                                'New or unconfirmed evidence was associated after this report finished; it requires a separate report.');
+                                'Current evidence or unavailable-source metadata is absent from this finished report and its immutable exports; a separate report is required.');
                         }
                         // Filed on an earlier run (resume). Don't ban, upload or
                         // export again: re-exporting would overwrite the
@@ -404,30 +407,43 @@ class FinalizeCase extends AbstractJob
                     $this->advanceToNextSubject();
                     break;
 
+                case 'attachments':
                 case 'content':
                     // Delete a subject's content only after their NCMEC report
                     // is confirmed finished. A subject whose submission errored
                     // (skipped by the catch below) keeps their content.
                     $report = $submitter->getExistingReport();
-                    if (!$report || !$report->ncmec_report_id || !$report->submitted_on)
+                    if (!$report || !$report->ncmec_report_id || !$report->submitted_on || !$report->files_verified
+                        || isset($this->data['deferred_subjects'][(string)$logUserId]))
                     {
-                        \XF::logError("NCMEC Case #{$case->case_id}: not deleting content for user {$logUserId} because their NCMEC report was not finished.");
+                        \XF::logError("NCMEC Case #{$case->case_id}: retaining all attachments and content for user {$logUserId} because the report is unfinished, its finish file list is unverified, or later evidence requires review. Successful remote submission remains recorded; review the API log and retained associations before cleanup.");
                         $this->data['current_user_index']++;
-                        $this->data['state'] = 'content';
+                        $this->data['state'] = 'attachments';
+                        $this->data['attachment_cleanup_cursor'] = null;
+                        $this->data['cleanup_cursor'] = null;
                         break;
                     }
 
                     $remainingTime = $maxRunTime - (microtime(true) - $startTime);
                     if ($remainingTime < 1) $remainingTime = 1;
 
+                    if ($this->data['state'] === 'attachments')
+                    {
+                        if ($submitter->deleteAttachments($remainingTime, $this->data['attachment_cleanup_cursor']))
+                        {
+                            $this->data['state'] = 'content';
+                        }
+                        break;
+                    }
                     $done = $submitter->deleteContent($remainingTime, $this->data['cleanup_cursor']);
 
                     if ($done)
                     {
                         // Move to next user
                         $this->data['current_user_index']++;
-                        $this->data['state'] = 'content';
+                        $this->data['state'] = 'attachments';
                         $this->data['cleanup_cursor'] = null;
+                        $this->data['attachment_cleanup_cursor'] = null;
                     }
                     // Else stay in 'content' state and resume
                     break;
@@ -459,10 +475,11 @@ class FinalizeCase extends AbstractJob
             // subject's report stays unfinished: the cleanup phase keeps their
             // content and the case is not marked submitted.
             $this->data['current_user_index']++;
-            $this->data['state'] = ($this->data['phase'] === 'submit') ? 'init' : 'content';
+            $this->data['state'] = ($this->data['phase'] === 'submit') ? 'init' : 'attachments';
             $this->data['last_data_id'] = 0;
             $this->data['file_failures'] = [];
             $this->data['cleanup_cursor'] = null;
+            $this->data['attachment_cleanup_cursor'] = null;
         }
 
         if (microtime(true) - $startTime > $maxRunTime)
@@ -481,6 +498,7 @@ class FinalizeCase extends AbstractJob
         $this->data['last_data_id'] = 0;
         $this->data['file_failures'] = [];
         $this->data['cleanup_cursor'] = null;
+        $this->data['attachment_cleanup_cursor'] = null;
     }
 
     /**
@@ -549,10 +567,9 @@ class FinalizeCase extends AbstractJob
     }
 
     /**
-     * Stop the submission before finishing the subject's NCMEC report. The
-     * report stays open, no content is deleted, and the case stays finalized
-     * but not submitted. That state shows as resubmittable in the admin panel
-     * and is what usips-ncmec:resume-case looks for.
+     * Retain this subject's evidence for review and stop its submission. A case
+     * with independent subject reports can continue those reports; the case
+     * remains unsubmitted until all current evidence is acknowledged.
      *
      * @param \USIPS\NCMEC\Entity\CaseFile $case
      * @param int|string $logUserId
@@ -561,13 +578,19 @@ class FinalizeCase extends AbstractJob
     protected function haltSubmission(\USIPS\NCMEC\Entity\CaseFile $case, $logUserId, string $reason): JobResult
     {
         \XF::logError(sprintf(
-            'NCMEC Case #%d submission HALTED before finishing the NCMEC report for user %s: %s The NCMEC report was left open (not finished), no content was deleted, and the case remains finalized but not submitted. Fix the cause (see the preceding upload/fileinfo errors and the NCMEC API log), then resume with "php cmd.php usips-ncmec:resume-case %d --execute" or re-finalize the case in the admin panel.',
+            'NCMEC Case #%d submission requires review for user %s: %s This subject\'s evidence is retained and the case remains finalized but not submitted. Independent subject reports can continue. Review the upload/fileinfo errors, API log and immutable export: unfinished reports can be resumed with "php cmd.php usips-ncmec:resume-case %d --execute"; evidence added after a report finished requires a separate report.',
             $case->case_id,
             $logUserId,
             $reason,
             $case->case_id
         ));
 
+        if ($this->data['phase'] === 'submit' && !$case->reported_person_id && $logUserId !== 'ALL')
+        {
+            $this->data['deferred_subjects'][(string)$logUserId] = $reason;
+            $this->advanceToNextSubject();
+            return $this->resume();
+        }
         return $this->complete();
     }
 

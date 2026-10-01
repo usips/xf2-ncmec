@@ -35,6 +35,11 @@ final class FakeNcmecClient
     public string $finishCode = '0';
     public bool $omitFinishedFiles = false;
     public array $stagedPaths = [];
+    public array $failUploadDataIds = [];
+    public array $uploadReportIds = [];
+    public array $finishReportIds = [];
+    private array $finishedReports = [];
+    private array $abandonedReports = [];
     private array $files = [];
     private int $currentReportId = 0;
 
@@ -61,6 +66,12 @@ final class FakeNcmecClient
             }
             $this->stagedPaths[] = $path;
             $this->uploadCalls++;
+            $this->uploadReportIds[] = $reportId;
+            if (isset($this->failUploadDataIds[$dataId]) || isset($this->abandonedReports[$reportId]))
+            {
+                $result[$dataId] = ['ok' => false, 'description' => 'fixture upload failure', 'code' => 503, 'error' => ''];
+                continue;
+            }
             $fileId = 'evidence-' . $this->currentReportId . '-' . $dataId;
             $this->files[$reportId][$fileId] = true;
             $result[$dataId] = ['ok' => true, 'fileId' => $fileId];
@@ -95,6 +106,11 @@ final class FakeNcmecClient
         }
         $this->stagedPaths[] = $path;
         $this->uploadCalls++;
+        $this->uploadReportIds[] = $reportId;
+        if (isset($this->abandonedReports[$reportId]))
+        {
+            return new \SimpleXMLElement('<response><responseCode>404</responseCode><responseDescription>fixture abandoned report</responseDescription></response>');
+        }
         $fileId = 'supplemental-' . $this->currentReportId . '-' . $this->uploadCalls;
         $this->files[$reportId][$fileId] = true;
         return new \SimpleXMLElement('<response><responseCode>0</responseCode><fileId>' . $fileId . '</fileId></response>');
@@ -114,6 +130,15 @@ final class FakeNcmecClient
     public function finishReport(int $reportId): \SimpleXMLElement
     {
         $this->finishCalls++;
+        $this->finishReportIds[] = $reportId;
+        if (isset($this->finishedReports[$reportId]) || isset($this->abandonedReports[$reportId]))
+        {
+            return new \SimpleXMLElement('<response><responseCode>409</responseCode><responseDescription>fixture report is already closed or expired</responseDescription></response>');
+        }
+        if ($this->finishCode === '0')
+        {
+            $this->finishedReports[$reportId] = true;
+        }
         $xml = new \SimpleXMLElement('<response><responseCode>' . $this->finishCode
             . '</responseCode><responseDescription>fixture finish</responseDescription><files/></response>');
         if (!$this->omitFinishedFiles)
@@ -135,6 +160,16 @@ final class FakeNcmecClient
             }
         }
         return $xml;
+    }
+
+    public function abandonUnfinishedReport(int $reportId): void
+    {
+        if (isset($this->finishedReports[$reportId]))
+        {
+            throw new \LogicException('The fixture must only expire an unfinished remote report.');
+        }
+        unset($this->files[$reportId]);
+        $this->abandonedReports[$reportId] = true;
     }
 
     public function __call(string $method, array $arguments)
@@ -284,6 +319,16 @@ abstract class RuntimeTestCase extends TestCase
             \XF::em()->find('XF:User', $fixture['user_id']));
     }
 
+    protected function additionalSubject(array $fixture): array
+    {
+        $userId = $this->subject();
+        $incidentId = $this->insert('xf_usips_ncmec_incident', ['case_id' => $fixture['case_id'],
+            'title' => 'Independent runtime subject', 'user_id' => 0, 'username' => 'System']);
+        $this->insert('xf_usips_ncmec_incident_user', ['incident_id' => $incidentId,
+            'user_id' => $userId, 'username' => 'NcmecFixture']);
+        return ['case_id' => $fixture['case_id'], 'incident_id' => $incidentId, 'user_id' => $userId];
+    }
+
     protected function singleReport(array $fixture): void
     {
         $personId = $this->insert('xf_usips_ncmec_person', ['first_name' => 'Runtime reported person']);
@@ -312,6 +357,36 @@ abstract class RuntimeTestCase extends TestCase
     {
         $this->insert('xf_usips_ncmec_incident_attachment_data', ['incident_id' => $fixture['incident_id'],
             'data_id' => $dataId, 'user_id' => $fixture['user_id'], 'username' => 'NcmecFixture']);
+    }
+
+    protected function evidencePath(int $dataId): string
+    {
+        $data = \XF::em()->find('XF:AttachmentData', $dataId);
+        self::assertNotNull($data);
+        return $data->getAbstractedDataPath();
+    }
+
+    protected function assertEvidenceRetained(array $fixture, int $dataId, string $path): void
+    {
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_attachment_data
+            WHERE incident_id = ? AND data_id = ?', [$fixture['incident_id'], $dataId]));
+        self::assertTrue(\XF::app()->fs()->has($path), 'The original evidence file must remain in local storage.');
+        self::assertSame('NCMEC runtime fixture bytes', \XF::app()->fs()->read($path));
+    }
+
+    protected function assertAttachmentCleanupRejected(RuntimeSubmitter $submitter): void
+    {
+        $cursor = null;
+        try
+        {
+            $submitter->deleteAttachments(1, $cursor);
+            self::fail('Cleanup must reject a report without both a finished state and a verified file list.');
+        }
+        catch (\RuntimeException $e)
+        {
+            self::assertStringContainsString('requires a finished report', $e->getMessage());
+        }
     }
 
     protected function associateContent(array $fixture, string $type, int $id): void
@@ -360,7 +435,7 @@ abstract class RuntimeTestCase extends TestCase
         return ['conversation_id' => $conversationId, 'message_id' => $messageId];
     }
 
-    protected function runJob(int $caseId, array $data = [], int $limit = 80): array
+    protected function runJob(int $caseId, array $data = [], int $limit = 80, float $maxRunTime = 0.1): array
     {
         $states = [];
         $data['case_id'] = $caseId;
@@ -369,7 +444,7 @@ abstract class RuntimeTestCase extends TestCase
             // Reconstruct from persisted JobResult data each time, as the real
             // job runner does when a chunk resumes in a later request.
             $job = new FinalizeCase(\XF::app(), 0, $data);
-            $result = $job->run(0.1);
+            $result = $job->run($maxRunTime);
             $states[] = $job->getData();
             if ($result->result === JobResult::RESULT_COMPLETED)
             {
@@ -378,7 +453,10 @@ abstract class RuntimeTestCase extends TestCase
             self::assertSame(JobResult::RESULT_RESUME, $result->result);
             $data = $result->data;
         }
-        self::fail('FinalizeCase did not finish within a bounded number of real job chunks.');
+        $errors = \XF::db()->fetchAllColumn('SELECT message FROM xf_error_log WHERE message LIKE ? ORDER BY error_id DESC LIMIT 5',
+            '%Case%' . $caseId . '%');
+        self::fail('FinalizeCase did not finish within a bounded number of real job chunks. Last job data: '
+            . json_encode($data, JSON_THROW_ON_ERROR) . '; recent case errors: ' . json_encode($errors, JSON_THROW_ON_ERROR));
     }
 
     protected function receipt(int $dataId): array

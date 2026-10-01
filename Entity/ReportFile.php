@@ -17,6 +17,7 @@ use XF\Mvc\Entity\Structure;
  * @property bool $publicly_available
  * @property string $ip_capture_event
  * @property int|null $data_id Source XF attachment data_id (attachment evidence files only)
+ * @property string|null $attachment_snapshot Fingerprint of the source data row staged for upload
  * @property string|null $supplemental_key Export name (supplemental files only, e.g. users.json)
  * @property bool $file_details_submitted Whether /fileinfo succeeded for this file
  *
@@ -51,6 +52,7 @@ class ReportFile extends Entity
             'publicly_available' => ['type' => self::BOOL, 'default' => false],
             'ip_capture_event' => ['type' => self::BINARY, 'maxLength' => 16, 'default' => ''],
             'data_id' => ['type' => self::UINT, 'nullable' => true, 'default' => null],
+            'attachment_snapshot' => ['type' => self::STR, 'maxLength' => 64, 'nullable' => true, 'default' => null],
             'supplemental_key' => ['type' => self::STR, 'maxLength' => 100, 'nullable' => true, 'default' => null],
             'file_details_submitted' => ['type' => self::BOOL, 'default' => false],
         ];

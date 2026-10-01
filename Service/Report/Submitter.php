@@ -117,13 +117,13 @@ class Submitter extends AbstractService
      * Upload a batch of attachments to NCMEC with the network I/O parallelized
      * across $lanes concurrent requests (uploads, then fileinfos). All DB /
      * entity work — ReportFile creation, dedup, fileId persistence, and the
-     * post-upload attachment deletes — stays on this single process thread, so
+     * receipt persistence — stays on this single process thread, so
      * there are no cross-request races.
      *
-     * Our copy of an attachment is deleted only once BOTH its /upload and its
-     * /fileinfo have succeeded. Anything else is returned as a failure and left
-     * in place so the caller can retry it. The caller must not finish the NCMEC
-     * report while failures remain.
+     * Upload and fileinfo receipts never authorize deleting our copy. NCMEC
+     * expires unfinished reports, so evidence stays local until /finish succeeds
+     * and its returned file list has been verified and persisted. The caller
+     * must not finish the report while upload or fileinfo failures remain.
      *
      * @param \XF\Entity\AttachmentData[] $attachmentDataList
      * @param int $lanes
@@ -159,17 +159,31 @@ class Submitter extends AbstractService
             {
                 if ($reportFile->file_details_submitted)
                 {
-                    $results[$dataId] = $this->cleanupSentAttachment($attachmentData);
+                    $results[$dataId] = ['ok' => true, 'error' => '', 'cleanup' => 'retained'];
                 }
                 else
                 {
                     // Uploaded earlier but /fileinfo never succeeded: resend it
-                    // and keep our copy until it does.
+                    // and keep our copy until the whole report is finished.
                     $toDetail[$dataId] = ['ad' => $attachmentData, 'rf' => $reportFile];
                 }
                 continue;
             }
 
+            $sourceRow = ContentExport::readEntity($attachmentData);
+            if (!$sourceRow)
+            {
+                $results[$dataId] = ['ok' => false, 'error' => 'attachment source disappeared before staging'];
+                continue;
+            }
+            // Association listeners update preservation counters with direct
+            // SQL, so a cached entity can lag the stored source before upload.
+            // Stage from a fresh entity built from this current row, while the
+            // second read below still detects changes during staging.
+            $this->em()->detachEntity($attachmentData);
+            $attachmentData = $this->em()->instantiateEntity('XF:AttachmentData', $sourceRow);
+            $reportFile->original_file_name = $attachmentData->filename;
+            $snapshot = ContentExport::fingerprint($sourceRow);
             $tempFile = $this->stageAttachmentToTemp($attachmentData);
             if ($tempFile === null)
             {
@@ -181,6 +195,15 @@ class Submitter extends AbstractService
                 $results[$dataId] = ['ok' => false, 'error' => $error];
                 continue;
             }
+            $stagedRow = ContentExport::readEntity($attachmentData);
+            if (!$stagedRow || !hash_equals($snapshot, ContentExport::fingerprint($stagedRow)))
+            {
+                @unlink($tempFile);
+                $results[$dataId] = ['ok' => false, 'error' => 'attachment source changed while staging'];
+                continue;
+            }
+            $reportFile->attachment_snapshot = $snapshot;
+            $reportFile->save();
 
             $toUpload[$dataId] = [
                 'ad' => $attachmentData,
@@ -237,8 +260,8 @@ class Submitter extends AbstractService
                 }
                 $fileInfoResults = $this->apiClient->submitFileDetailsParallel($fileInfoXml, $lanes, $logContext);
 
-                // Phase E (serial DB): record the result. Remove our copy only
-                // when the file is fully sent (upload + fileinfo).
+                // Phase E (serial DB): persist the receipt and retain all local
+                // evidence until the whole report is finished and verified.
                 foreach ($toDetail as $dataId => $p)
                 {
                     $i = $fileInfoResults[$dataId] ?? null;
@@ -246,7 +269,7 @@ class Submitter extends AbstractService
                     {
                         $p['rf']->file_details_submitted = true;
                         $p['rf']->save();
-                        $results[$dataId] = $this->cleanupSentAttachment($p['ad']);
+                        $results[$dataId] = ['ok' => true, 'error' => '', 'cleanup' => 'retained'];
                     }
                     else
                     {
@@ -667,7 +690,7 @@ class Submitter extends AbstractService
         ", [$this->case->case_id]);
     }
 
-    public function exportContentType(string $type, ?int $reportId = null)
+    public function exportContentType(string $type, ?int $reportId = null, bool $missingOnly = false)
     {
         if (!preg_match('/^[a-z0-9_]+$/D', $type))
         {
@@ -687,7 +710,8 @@ class Submitter extends AbstractService
             }
         }
         $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
-        $filename = $type . 's.json';
+        $exportName = $type . 's' . ($missingOnly ? '.missing' : '');
+        $filename = $exportName . '.json';
         $abstractPath = "internal-data://ncmec/report_{$reportId}/{$filename}";
         $fs = $this->app->fs();
         $receipt = $this->db()->fetchRow('SELECT ncmec_file_id, file_details_submitted
@@ -710,6 +734,10 @@ class Submitter extends AbstractService
                 }
                 if ($receipt['file_details_submitted'])
                 {
+                    if (!$missingOnly && !$this->report->submitted_on)
+                    {
+                        $this->exportContentType($type, $reportId, true);
+                    }
                     return;
                 }
                 $source = $fs->readStream($abstractPath);
@@ -727,7 +755,15 @@ class Submitter extends AbstractService
                     if (is_resource($target)) fclose($target);
                 }
                 $this->uploadSupplementalFile($tempFile, $filename);
+                if (!$missingOnly && !$this->report->submitted_on)
+                {
+                    $this->exportContentType($type, $reportId, true);
+                }
                 return;
+            }
+            if ($this->report->submitted_on)
+            {
+                throw new \RuntimeException('The NCMEC report is already finished; omitted source metadata requires a separate report.');
             }
 
             $manifestFile = \XF\Util\File::getTempFile();
@@ -748,12 +784,6 @@ class Submitter extends AbstractService
                 }
                 foreach ($incidentContents as $content)
                 {
-                    $entity = $content->getContent();
-                    $row = $entity ? ContentExport::readEntity($entity) : null;
-                    if (!$row)
-                    {
-                        continue;
-                    }
                     $association = $this->db()->fetchRow('SELECT content.*
                         FROM xf_usips_ncmec_incident_content AS content
                         INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = content.incident_id
@@ -764,13 +794,37 @@ class Submitter extends AbstractService
                     {
                         continue;
                     }
+                    $entity = $content->getContent();
+                    $row = $entity ? ContentExport::readEntity($entity) : null;
+                    if ($missingOnly && ($row || ContentExport::containsAssociation($this->app, $reportId, $association)))
+                    {
+                        continue;
+                    }
+                    if (!$row && !ContentExport::sourceMissing($this->app, $association))
+                    {
+                        throw new \RuntimeException('NCMEC source could not be exported, but its absence was not confirmed.');
+                    }
                     if (!$first) fwrite($handle, ",\n");
-                    fwrite($handle, json_encode(ContentExport::payload($entity, $row), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+                    $payload = $row ? ContentExport::payload($entity, $row) : [
+                        '_ncmec_export' => [
+                            'source_status' => 'missing',
+                            'content_exported' => false,
+                            'incident_id' => (int)$association['incident_id'],
+                            'content_type' => $type,
+                            'content_id' => (int)$association['content_id'],
+                            'user_id' => (int)$association['user_id'],
+                            'username' => $association['username'],
+                            'recorded_at' => \XF::$time,
+                        ],
+                    ];
+                    fwrite($handle, json_encode($payload, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
                     $first = false;
                     fwrite($manifest, json_encode([
                         'incident_id' => (int)$association['incident_id'], 'content_type' => $type,
                         'content_id' => (int)$association['content_id'], 'user_id' => (int)$association['user_id'],
-                        'snapshot' => ContentExport::fingerprint($row),
+                        'source_status' => $row ? 'exported' : 'missing',
+                        'snapshot' => $row ? ContentExport::fingerprint($row) : null,
+                        'association_snapshot' => ContentExport::fingerprint($association),
                     ], JSON_THROW_ON_ERROR) . "\n");
                 }
                 $this->app->em()->clearEntityCache();
@@ -781,7 +835,11 @@ class Submitter extends AbstractService
             $handle = null;
             fclose($manifest);
             $manifest = null;
-            foreach ([$abstractPath => $tempFile, "internal-data://ncmec/report_{$reportId}/{$type}s.manifest.jsonl" => $manifestFile] as $path => $localFile)
+            if ($missingOnly && $first)
+            {
+                return;
+            }
+            foreach ([$abstractPath => $tempFile, "internal-data://ncmec/report_{$reportId}/{$exportName}.manifest.jsonl" => $manifestFile] as $path => $localFile)
             {
                 $stream = fopen($localFile, 'r');
                 try
@@ -844,13 +902,53 @@ class Submitter extends AbstractService
         }
     }
 
+    public function deleteAttachments($maxRunTime = null, ?int &$cursor = null): bool
+    {
+        $startTime = microtime(true);
+        $this->report = $this->getExistingReport();
+        if (!$this->report || !$this->report->submitted_on || !$this->report->files_verified)
+        {
+            throw new \RuntimeException('NCMEC attachment cleanup requires a finished report with a verified file list.');
+        }
+        $cursor = $cursor ?? 0;
+        $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
+        $db = $this->db();
+        while (true)
+        {
+            $dataIds = $db->fetchAllColumn('SELECT DISTINCT data.data_id
+                FROM xf_usips_ncmec_incident_attachment_data AS data
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = data.incident_id
+                WHERE incident.case_id = ? AND data.user_id IN (' . $db->quote($userIds) . ')
+                    AND data.data_id > ? ORDER BY data.data_id LIMIT 100 LOCK IN SHARE MODE',
+                [$this->case->case_id, $cursor]);
+            if (!$dataIds)
+            {
+                return true;
+            }
+            foreach ($dataIds as $dataId)
+            {
+                $cursor = (int)$dataId;
+                $data = $this->em()->find('XF:AttachmentData', $cursor);
+                if ($data)
+                {
+                    $this->cleanupSentAttachment($data);
+                }
+                if ($maxRunTime && microtime(true) - $startTime >= $maxRunTime)
+                {
+                    return false;
+                }
+            }
+            $this->app->em()->clearEntityCache();
+        }
+    }
+
     public function deleteContent($maxRunTime = null, ?array &$cursor = null)
     {
         $startTime = microtime(true);
         $this->report = $this->getExistingReport();
-        if (!$this->report || !$this->report->ncmec_report_id || !$this->report->submitted_on)
+        if (!$this->report || !$this->report->ncmec_report_id || !$this->report->submitted_on || !$this->report->files_verified)
         {
-            throw new \RuntimeException('NCMEC content cleanup requires a finished report.');
+            throw new \RuntimeException('NCMEC content cleanup requires a finished report with a verified file list.');
         }
         $cursor = $cursor ?: [0, '', 0];
         $userIds = array_map(static fn($subject) => (int)$subject->user_id, $this->subjects);
@@ -981,10 +1079,22 @@ class Submitter extends AbstractService
             
             if ($response && (string)$response->responseCode === '0')
             {
-                $this->verifySubmittedFiles($response);
-                
+                // A successful /finish is irreversible remote state. Persist it
+                // before auditing the returned file list, so an audit exception
+                // never causes a later run to try to finish the report again.
                 $this->report->submitted_on = \XF::$time;
+                $this->report->files_verified = false;
                 $this->report->save();
+                try
+                {
+                    $this->verifySubmittedFiles($response);
+                    $this->report->files_verified = true;
+                    $this->report->save();
+                }
+                catch (\Throwable $e)
+                {
+                    \XF::logException($e, false, "NCMEC Report #{$this->report->report_id} finished remotely; local evidence retained because its file list could not be verified. Review the successful finish response in the API log before resolving the case: ");
+                }
             }
             else
             {
@@ -1029,6 +1139,7 @@ class Submitter extends AbstractService
         if (!empty($extra))
         {
              \XF::logError("NCMEC Report #{$this->report->report_id} finished but NCMEC response contains unexpected file IDs: " . implode(', ', $extra));
+             throw new \RuntimeException('NCMEC finish response contained files absent from the local receipts.');
         }
     }
 

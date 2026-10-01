@@ -4,10 +4,11 @@ namespace USIPS\NCMEC\Tests\Integration;
 
 final class SubmitterRuntimeTest extends RuntimeTestCase
 {
-    public function testFileinfoRetryReusesPersistedUploadReceiptAndThenCleansOnlyLocalCopy(): void
+    public function testFileinfoRetryKeepsOriginalUntilTheReportIsFinishedAndVerified(): void
     {
         $fixture = $this->caseFixture();
         $dataId = $this->evidence($fixture);
+        $path = $this->evidencePath($dataId);
         $submitter = $this->submitter($fixture);
         $submitter->ensureReportOpened();
         $this->client->failFileDetails = 1;
@@ -27,14 +28,26 @@ final class SubmitterRuntimeTest extends RuntimeTestCase
         $retry = $this->submitter($fixture);
         $second = $retry->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 2);
         self::assertTrue($second[$dataId]['ok']);
-        self::assertSame('deleted', $second[$dataId]['cleanup']);
+        self::assertSame('retained', $second[$dataId]['cleanup']);
         self::assertSame($receipt['ncmec_file_id'], $this->receipt($dataId)['ncmec_file_id']);
         self::assertSame(1, (int)$this->receipt($dataId)['file_details_submitted']);
         self::assertSame(1, $this->client->uploadCalls, 'Retrying fileinfo must not upload the evidence a second time.');
         self::assertSame(2, $this->client->detailCalls);
         self::assertSame(0, $retry->countOutstandingEvidence());
         self::assertSame([$dataId => true], $retry->getMissingAttachmentSendState([$dataId]));
+        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE case_id = ?', $fixture['case_id']));
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
+
+        $this->assertAttachmentCleanupRejected($retry);
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
+        $retry->finishReport();
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT files_verified FROM xf_usips_ncmec_report WHERE case_id = ?', $fixture['case_id']));
+        $cursor = null;
+        self::assertTrue($retry->deleteAttachments(1, $cursor));
         self::assertSame(0, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        self::assertFalse(\XF::app()->fs()->has($path));
+        self::assertSame(1, $this->client->uploadCalls, 'Cleanup must not upload acknowledged evidence again.');
+        self::assertSame(2, $this->client->detailCalls);
         $this->assertNoStagedFilesRemain();
     }
 
@@ -43,20 +56,57 @@ final class SubmitterRuntimeTest extends RuntimeTestCase
         $fixture = $this->caseFixture();
         $other = $this->caseFixture($fixture['user_id']);
         $dataId = $this->evidence($fixture);
+        $cachedData = \XF::em()->find('XF:AttachmentData', $dataId);
+        $path = $cachedData->getAbstractedDataPath();
         $this->associateEvidence($other, $dataId);
         \XF::db()->update('xf_attachment_data', ['usips_ncmec_incident_count' => 2], 'data_id = ?', $dataId);
+        self::assertSame(1, $cachedData->usips_ncmec_incident_count, 'The caller still holds the entity from before the raw counter update.');
         $submitter = $this->submitter($fixture);
         $submitter->ensureReportOpened();
 
-        $results = $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
-        self::assertTrue($results[$dataId]['ok']);
+        $results = $submitter->processAttachmentsBatch([$cachedData], 1);
+        self::assertTrue($results[$dataId]['ok'], json_encode($results[$dataId], JSON_THROW_ON_ERROR));
         self::assertSame('retained', $results[$dataId]['cleanup']);
+        self::assertSame(\USIPS\NCMEC\ContentExport::fingerprint(\XF::db()->fetchRow('SELECT * FROM xf_attachment_data WHERE data_id = ?', $dataId)),
+            $this->receipt($dataId)['attachment_snapshot'], 'The persisted upload snapshot must describe the refreshed source row.');
         self::assertSame(0, $submitter->countOutstandingEvidence(), 'A complete receipt is sent even when a hold keeps the bytes.');
         self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_attachment_data WHERE data_id = ?', $dataId));
         self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_attachment_data
             WHERE incident_id = ? AND data_id = ?', [$other['incident_id'], $dataId]));
 
         $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
+        $submitter->finishReport();
+        $cursor = null;
+        self::assertTrue($submitter->deleteAttachments(1, $cursor));
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
+        $this->assertEvidenceRetained($other, $dataId, $path);
+        self::assertSame(1, $this->client->uploadCalls);
+        self::assertSame(1, $this->client->detailCalls);
+        $this->assertNoStagedFilesRemain();
+    }
+
+    public function testAttachmentChangedAfterUploadIsRetainedByTheResumedCleanup(): void
+    {
+        $fixture = $this->caseFixture();
+        $dataId = $this->evidence($fixture);
+        $path = $this->evidencePath($dataId);
+        $submitter = $this->submitter($fixture);
+        $report = $submitter->ensureReportOpened();
+        $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
+        $receipt = $this->receipt($dataId);
+        self::assertNotEmpty($receipt['attachment_snapshot']);
+        \XF::db()->update('xf_attachment_data', ['filename' => 'Changed after upload.txt'], 'data_id = ?', $dataId);
+        $submitter->finishReport();
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT files_verified FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+
+        // Cleanup runs in a later request with the changed entity loaded fresh.
+        // Comparing only that entity to its current row would falsely permit it.
+        \XF::em()->clearEntityCache();
+        $cursor = null;
+        self::assertTrue($this->submitter($fixture)->deleteAttachments(1, $cursor));
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
+        self::assertSame('Changed after upload.txt', \XF::db()->fetchOne('SELECT filename FROM xf_attachment_data WHERE data_id = ?', $dataId));
+        self::assertSame($receipt['attachment_snapshot'], $this->receipt($dataId)['attachment_snapshot']);
         self::assertSame(1, $this->client->uploadCalls);
         self::assertSame(1, $this->client->detailCalls);
         $this->assertNoStagedFilesRemain();
@@ -126,26 +176,33 @@ final class SubmitterRuntimeTest extends RuntimeTestCase
         self::assertSame(1, $submitter->countOutstandingEvidence(), 'A receipt for a different remote report cannot authorize completion.');
     }
 
-    public function testSuccessfulFinishResponseMustContainEveryPersistedUploadedFile(): void
+    public function testSuccessfulRemoteFinishWithMissingFileIdsIsDurableAndKeepsEvidence(): void
     {
         $fixture = $this->caseFixture();
+        $dataId = $this->evidence($fixture);
+        $path = $this->evidencePath($dataId);
         $submitter = $this->submitter($fixture);
         $report = $submitter->ensureReportOpened();
+        $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
         $submitter->exportUserData();
         $this->client->omitFinishedFiles = true;
-        try
-        {
-            $submitter->finishReport();
-            self::fail('A response omitting uploaded files must not mark the report submitted.');
-        }
-        catch (\RuntimeException $e)
-        {
-            self::assertNotSame('', $e->getMessage());
-        }
-        self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
-        $this->client->omitFinishedFiles = false;
         $submitter->finishReport();
         self::assertGreaterThan(0, (int)\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertSame(0, (int)\XF::db()->fetchOne('SELECT files_verified FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        self::assertNotEmpty(\XF::db()->fetchAllColumn('SELECT message FROM xf_error_log WHERE message LIKE ?',
+            'NCMEC Report #' . $report->report_id . ' finished but NCMEC response is missing file IDs:%'));
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
+
+        // NCMEC has already accepted /finish. A new request must preserve that
+        // fact even when the earlier returned file list needs investigation.
+        \XF::em()->clearEntityCache();
+        $this->client->omitFinishedFiles = false;
+        $retry = $this->submitter($fixture);
+        $retry->finishReport();
+        $this->assertAttachmentCleanupRejected($retry);
+        self::assertSame(1, $this->client->finishCalls, 'A successful remote finish cannot be retried to repair local verification.');
+        self::assertSame(0, (int)\XF::db()->fetchOne('SELECT files_verified FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+        $this->assertEvidenceRetained($fixture, $dataId, $path);
         $this->assertNoStagedFilesRemain();
     }
 
@@ -165,6 +222,52 @@ final class SubmitterRuntimeTest extends RuntimeTestCase
             self::assertNotSame('', $e->getMessage());
         }
         self::assertNull(\XF::db()->fetchOne('SELECT submitted_on FROM xf_usips_ncmec_report WHERE report_id = ?', $report->report_id));
+    }
+
+    public function testMissingContentExportRecordsItsAbsenceAndCannotAuthorizeDeletingARestoredOriginal(): void
+    {
+        $fixture = $this->caseFixture();
+        $thread = $this->thread($fixture);
+        \XF::db()->update('xf_post', ['user_id' => $fixture['user_id']], 'post_id = ?', $thread['reply_id']);
+        $this->associateContent($fixture, 'post', $thread['reply_id']);
+        $original = \XF::db()->fetchRow('SELECT * FROM xf_post WHERE post_id = ?', $thread['reply_id']);
+        \XF::db()->delete('xf_post', 'post_id = ?', $thread['reply_id']);
+        \XF::em()->clearEntityCache();
+        $submitter = $this->submitter($fixture);
+        $report = $submitter->ensureReportOpened();
+
+        self::assertSame(1, $submitter->countUnacknowledgedContent(), 'Absence is not acknowledged until its metadata has been sent.');
+        $submitter->exportContentType('post');
+        $archive = 'internal-data://ncmec/report_' . $report->report_id . '/posts.json';
+        $payload = json_decode(\XF::app()->fs()->read($archive), true, 512, JSON_THROW_ON_ERROR);
+        self::assertCount(1, $payload);
+        self::assertArrayHasKey('_ncmec_export', $payload[0]);
+        $missing = $payload[0]['_ncmec_export'];
+        self::assertSame('missing', $missing['source_status']);
+        self::assertFalse($missing['content_exported']);
+        self::assertSame($fixture['incident_id'], $missing['incident_id']);
+        self::assertSame('post', $missing['content_type']);
+        self::assertSame($thread['reply_id'], $missing['content_id']);
+        self::assertSame($fixture['user_id'], $missing['user_id']);
+        self::assertArrayNotHasKey('message', $payload[0], 'An absence record must not pretend the original content was exported.');
+        $manifestPath = 'internal-data://ncmec/report_' . $report->report_id . '/posts.manifest.jsonl';
+        $manifest = json_decode(trim(\XF::app()->fs()->read($manifestPath)), true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('missing', $manifest['source_status']);
+        self::assertNull($manifest['snapshot']);
+        $submitter->finishReport();
+        self::assertSame(0, $submitter->countUnacknowledgedContent());
+
+        $this->insert('xf_post', $original);
+        \XF::em()->clearEntityCache();
+        $retry = $this->submitter($fixture);
+        self::assertSame(1, $retry->countUnacknowledgedContent(), 'A missing-source marker cannot acknowledge a subsequently restored original.');
+        $cursor = null;
+        self::assertTrue($retry->deleteContent(1, $cursor));
+        self::assertSame($original['message'], \XF::db()->fetchOne('SELECT message FROM xf_post WHERE post_id = ?', $thread['reply_id']));
+        self::assertSame(1, (int)\XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$fixture['incident_id'], 'post', $thread['reply_id']]));
+        self::assertSame($payload, json_decode(\XF::app()->fs()->read($archive), true, 512, JSON_THROW_ON_ERROR));
+        $this->assertNoStagedFilesRemain();
     }
 
     public function testChangedContentAndNewAssociationAfterExportAreRetained(): void
