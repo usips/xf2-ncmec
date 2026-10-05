@@ -23,6 +23,9 @@ abstract class AbstractFlagger extends AbstractService
     /** @var Creator|null */
     protected $creator;
 
+    /** Set when the flag owner is a mapped pseudonym member whose account is gone. */
+    protected $tombstonedOwner = false;
+
     public function __construct(\XF\App $app)
     {
         parent::__construct($app);
@@ -71,49 +74,42 @@ abstract class AbstractFlagger extends AbstractService
         $primaryItem = $this->buildContentItem($this->content, $contentUser);
         $contentItems = [$primaryItem];
 
-        try
+        // Mandatory reporting: failures must reach the moderator and the error
+        // log. Never swallow them into a "flagged" success on an empty incident.
+        $primaryTombstoned = $this->tombstonedOwner;
+        $additionalItems = $this->collectAdditionalContent($contentUser);
+        // Only the primary content's owner controls the loud tombstone
+        // outcome; unrelated tombstoned queue content must not poison it.
+        $this->tombstonedOwner = $primaryTombstoned;
+        if ($additionalItems)
         {
-            $additionalItems = $this->collectAdditionalContent($contentUser);
-            if ($additionalItems)
-            {
-                $contentItems = $this->mergeContentItems($contentItems, $additionalItems);
-            }
+            $contentItems = $this->mergeContentItems($contentItems, $additionalItems);
+        }
 
-            $creator->associateContentByIds($contentItems);
-            $creator->associateUsersByIds([$contentUser->user_id]);
-        }
-        catch (\Throwable $e)
-        {
-            \XF::logException($e, false, 'Failed to associate content to incident: ');
-        }
+        $creator->associateContentByIds($contentItems);
+        $creator->associateUsersByIds([$contentUser->user_id]);
 
         $incident->fastUpdate('last_update_date', \XF::$time);
 
-        try
-        {
-            $this->queueAssociationJobs($incident->incident_id, $contentUser->user_id, $contentItems);
-        }
-        catch (\Throwable $e)
-        {
-            \XF::logException($e, false, 'Failed to queue association jobs: ');
-        }
+        $this->queueAssociationJobs($incident->incident_id, $contentUser->user_id, $contentItems);
 
-        try
-        {
-            $this->closeReportsForContent($contentItems, $incident);
-        }
-        catch (\Throwable $e)
-        {
-            \XF::logException($e, false, 'Failed to close reports: ');
-        }
+        $this->closeReportsForContent($contentItems, $incident);
 
-        try
+        $this->deleteContent($contentItems);
+
+        if ($this->tombstonedOwner)
         {
-            $this->deleteContent($contentItems);
-        }
-        catch (\Throwable $e)
-        {
-            \XF::logException($e, false, 'Failed to delete content: ');
+            // The content is flagged (locked decision): the incident holds the
+            // evidence rows under a placeholder owner. Fail loudly afterwards —
+            // never report a clean success for an owner that cannot be linked.
+            \XF::logError(
+                'NCMEC CSAM flag: the pseudonym owner account no longer exists; incident #'
+                . $incident->incident_id . ' was recorded with a placeholder owner and requires manual review.'
+            );
+            throw new \RuntimeException(
+                'The pseudonym owner account no longer exists. Incident #' . $incident->incident_id
+                . ' was created with a placeholder owner and must be reviewed manually.'
+            );
         }
 
         return $incident;
@@ -141,10 +137,12 @@ abstract class AbstractFlagger extends AbstractService
      * IdentityAccess choke point. Returns null when the post has no pseudonym
      * mapping or the mapping is guest-authored (flagging then behaves exactly
      * as it does for any guest content). A mapping that names a member whose
-     * account is gone fails closed with an error: the flag cascade needs a
-     * concrete owner and must never degrade to the pseudonym.
+     * account is gone still flags: the caller gets an unsaved placeholder owner
+     * carrying the raw id and a `[deleted #N]` byline, the incident records the
+     * evidence without a user-level association, and flag() fails loudly once
+     * the evidence is committed.
      */
-    protected function pseudonymOwnerForFlag(Post $post, bool $errorOnUnavailableMappedOwner): ?User
+    protected function pseudonymOwnerForFlag(Post $post): ?User
     {
         $postId = (int) $post->post_id;
         if ($postId < 1 || (int) $post->user_id !== 0)
@@ -171,12 +169,12 @@ abstract class AbstractFlagger extends AbstractService
         }
 
         $owner = $this->em()->find('XF:User', $ownerId);
-        if (!$owner && $errorOnUnavailableMappedOwner)
+        if (!$owner)
         {
-            throw new \RuntimeException(
-                'Cannot flag pseudonymous content: the mapped owner member #' . $ownerId
-                . ' no longer exists. Associate it through the incident page instead.'
-            );
+            $this->tombstonedOwner = true;
+            $owner = $this->em()->create('XF:User');
+            $owner->set('user_id', $ownerId, ['forceSet' => true]);
+            $owner->username = $this->deletedOwnerUsername($ownerId);
         }
 
         return $owner;
@@ -216,6 +214,12 @@ abstract class AbstractFlagger extends AbstractService
             ->fetchOne();
     }
 
+    /** Placeholder byline for a mapped owner whose account is gone. */
+    protected function deletedOwnerUsername(int $userId): string
+    {
+        return '[deleted #' . $userId . ']';
+    }
+
     protected function queueAssociationJobs(int $incidentId, int $userId, array $contentItems): void
     {
         $jobManager = $this->app->jobManager();
@@ -223,9 +227,25 @@ abstract class AbstractFlagger extends AbstractService
         // Default time limit for user association (can be overridden or logic changed if needed)
         $timeLimitSeconds = TimeLimit::getDefaultSeconds();
 
+        // Serialize content references only; real owner ids and usernames are
+        // resolved at run time and must never sit in xf_job/xf_failed_job.
+        $jobItems = [];
+        foreach ($contentItems as $item)
+        {
+            if (empty($item['content_type']) || empty($item['content_id']))
+            {
+                continue;
+            }
+
+            $jobItems[] = [
+                'content_type' => $item['content_type'],
+                'content_id' => (int) $item['content_id'],
+            ];
+        }
+
         $jobManager->enqueue('USIPS\NCMEC:AssociateContent', [
             'incident_id' => $incidentId,
-            'content_items' => $contentItems,
+            'content_items' => $jobItems,
             'time_limit_seconds' => 0,
         ]);
 
@@ -322,7 +342,7 @@ abstract class AbstractFlagger extends AbstractService
         return $items;
     }
 
-    protected function extractContentOwner(Entity $entity, bool $errorOnUnavailableMappedOwner = true): ?User
+    protected function extractContentOwner(Entity $entity): ?User
     {
         if ($entity instanceof User)
         {
@@ -336,7 +356,7 @@ abstract class AbstractFlagger extends AbstractService
 
         if ($entity instanceof Post)
         {
-            $pseudonymOwner = $this->pseudonymOwnerForFlag($entity, $errorOnUnavailableMappedOwner);
+            $pseudonymOwner = $this->pseudonymOwnerForFlag($entity);
             if ($pseudonymOwner)
             {
                 return $pseudonymOwner;

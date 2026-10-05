@@ -69,7 +69,14 @@ class AssociateUser extends AbstractRebuildJob
         if ($result->result === JobResult::RESULT_COMPLETED && !empty($this->data['failed_user_ids']))
         {
             $failedIds = array_values(array_unique(array_map('intval', $this->data['failed_user_ids'])));
-            return JobResult::newFailed($this->jobId, $this->data, new \RuntimeException(
+            // The finished pass advanced `start` past the failed ids, so the
+            // persisted retry data would skip them on every reattempt. Rewind
+            // it to just before the first failure (successes are idempotent)
+            // and clear the failure list so a clean retry can complete.
+            $retryData = $this->data;
+            $retryData['start'] = min($failedIds) - 1;
+            $retryData['failed_user_ids'] = [];
+            return JobResult::newFailed($this->jobId, $retryData, new \RuntimeException(
                 'NCMEC AssociateUser failed for user ids: ' . implode(', ', $failedIds)
             ));
         }

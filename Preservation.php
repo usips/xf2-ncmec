@@ -178,7 +178,13 @@ class Preservation
             {
                 $post = $this->db->fetchRow('SELECT user_id, thread_id FROM xf_post
                     WHERE post_id = ? LOCK IN SHARE MODE', $contentId);
+                // The direct post-author pseudonym hold is checked explicitly,
+                // not only through the thread-wide scan in the parent hold, so
+                // cleanup cannot outrun a held pseudonymous author.
                 return $post && ($this->isUserPreserved((int)$post['user_id'])
+                    || $this->hasPreservedPseudonymOwners(
+                        $this->pseudonymMemberOwnerIdsForPreservation([$contentId])
+                    )
                     || $this->hasParentParticipantHold('thread', (int)$post['thread_id']));
             }
             if ($this->hasPreservedPseudonymOwners(

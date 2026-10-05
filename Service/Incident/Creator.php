@@ -381,6 +381,7 @@ class Creator extends AbstractService
             : [];
         $userIds = [];
         $failures = [];
+        $recorded = [];
 
         foreach ($contentKeys as $key => $data)
         {
@@ -406,6 +407,9 @@ class Creator extends AbstractService
                     : (int) $content->user_id;
                 if (!$userId)
                 {
+                    // Skipped items must not come back in the result: callers
+                    // close reports for everything returned, and nothing was
+                    // recorded for this content.
                     continue;
                 }
                 $user = $content->User && (int) $content->User->user_id === $userId
@@ -430,7 +434,10 @@ class Creator extends AbstractService
                         $existing->user_id = $userId;
                         $changed = true;
                     }
-                    if ($existing->username !== $username)
+                    // A placeholder byline must never replace a recorded real
+                    // one; it only fills rows that have no better attribution.
+                    if ($existing->username !== $username
+                        && !(!$user && !$this->isDeletedOwnerPlaceholder($existing->username)))
                     {
                         $existing->username = $username;
                         $changed = true;
@@ -459,6 +466,8 @@ class Creator extends AbstractService
                 {
                     $userIds[] = $userId;
                 }
+
+                $recorded[$key] = $data;
             }
             catch (\Throwable $e)
             {
@@ -475,7 +484,7 @@ class Creator extends AbstractService
 
         $this->throwIfAssociationFailed($failures);
 
-        return array_values($contentKeys);
+        return array_values($recorded);
     }
 
     /**
@@ -564,10 +573,17 @@ class Creator extends AbstractService
 
                 if ($existing)
                 {
-                    if ((int) $existing->user_id !== $userId || $existing->username !== $username)
+                    // A placeholder byline must never replace a recorded real
+                    // one; it only fills rows that have no better attribution.
+                    $keepUsername = $this->isDeletedOwnerPlaceholder($username)
+                        && !$this->isDeletedOwnerPlaceholder($existing->username);
+                    if ((int) $existing->user_id !== $userId || ($existing->username !== $username && !$keepUsername))
                     {
                         $existing->user_id = $userId;
-                        $existing->username = $username;
+                        if (!$keepUsername)
+                        {
+                            $existing->username = $username;
+                        }
                         $existing->save();
                     }
 
@@ -1057,6 +1073,12 @@ class Creator extends AbstractService
         return '[deleted #' . $userId . ']';
     }
 
+    /** Whether a byline is a placeholder rather than a recorded real username. */
+    protected function isDeletedOwnerPlaceholder(string $username): bool
+    {
+        return strpos($username, '[deleted #') === 0;
+    }
+
     /**
      * Item-level failures surface only after the rest of the batch was
      * recorded; completing silently would lose evidence without any trace.
@@ -1142,9 +1164,26 @@ class Creator extends AbstractService
             }
 
             $threadOwnerId = (int) ($item['user_id'] ?? 0);
-            if ($threadOwnerId && $firstPost->user_id !== $threadOwnerId)
+            if ($threadOwnerId)
             {
-                continue;
+                // A pseudonymous first post stores user_id=0; compare against
+                // the privately mapped owner, not the public zero, or every
+                // such comparison mismatches and first-post reports stay open.
+                $firstPostOwnerId = (int) $firstPost->user_id;
+                if (!$firstPostOwnerId)
+                {
+                    $identityAccess = $this->pseudonymIdentityAccess();
+                    if ($identityAccess)
+                    {
+                        $firstPostId = (int) $firstPost->post_id;
+                        $owners = $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation([$firstPostId]);
+                        $firstPostOwnerId = (int) ($owners[$firstPostId] ?? 0);
+                    }
+                }
+                if ($firstPostOwnerId !== $threadOwnerId)
+                {
+                    continue;
+                }
             }
 
             $this->closeReportsByContentRef('post', $firstPost->post_id, $processed);

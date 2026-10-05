@@ -35,7 +35,7 @@ class ApprovalQueue extends XFCP_ApprovalQueue
         }
 
         $contentOwner = $this->resolveContentOwner($content);
-        if (!$contentOwner || !$contentOwner->user_id)
+        if ((!$contentOwner || !$contentOwner->user_id) && !$this->hasPseudonymMemberOwner($content))
         {
             return $actions;
         }
@@ -43,6 +43,34 @@ class ApprovalQueue extends XFCP_ApprovalQueue
         $actions['flag_csam'] = \XF::phrase('report_state.flag_as_csam');
 
         return $actions;
+    }
+
+    /**
+     * Pseudonymous posts store user_id=0, so the public-owner check above
+     * hides the action. Offer it when the private mapping names a member; the
+     * flagger resolves (or placeholders) that owner through the same mapping.
+     */
+    protected function hasPseudonymMemberOwner(Entity $content): bool
+    {
+        if (!$content instanceof \XF\Entity\Post)
+        {
+            return false;
+        }
+
+        $postId = (int) $content->post_id;
+        if ($postId < 1 || (int) $content->user_id !== 0)
+        {
+            return false;
+        }
+
+        $identityAccess = \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->em()->getDb());
+        if (!$identityAccess)
+        {
+            return false;
+        }
+
+        $owners = $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation([$postId]);
+        return (int) ($owners[$postId] ?? 0) > 0;
     }
 
     protected function resolveContentOwner(Entity $content): ?User

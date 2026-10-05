@@ -35,11 +35,12 @@ class AssociateContent extends AbstractJob
 
         try {
             $creator->associateContentCascade($contentItems);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             // A partially recorded batch must surface as a failed job, never a
             // silent completion; the failed-job record keeps the data for retry.
             \XF::logException($e, false, 'NCMEC AssociateContent job failed: ');
-            return JobResult::newFailed($this->jobId, $this->data, $e);
+            return JobResult::newFailed($this->jobId, $this->data,
+                $e instanceof \Exception ? $e : new \RuntimeException($e->getMessage(), (int) $e->getCode(), $e));
         }
 
         return $this->complete();

@@ -12,6 +12,9 @@ namespace USIPS\NCMEC\Util;
  */
 class PseudonymIdentity
 {
+    /** GuestPosts 1.4.0, the first version with the incident-association API. */
+    private const MIN_GUEST_POSTS_VERSION_ID = 9;
+
     /** IdentityAccess methods NCMEC calls, all introduced by GuestPosts 1.4.0. */
     private const REQUIRED_METHODS = [
         'attachmentDataIdsForMemberIncidentSelection',
@@ -36,6 +39,16 @@ class PseudonymIdentity
         if (!$db->fetchOne('SELECT 1 FROM xf_addon WHERE addon_id = ? LOCK IN SHARE MODE', 'HappyBoard/GuestPosts'))
         {
             return null;
+        }
+
+        $versionId = (int) $db->fetchOne('SELECT version_id FROM xf_addon WHERE addon_id = ?', 'HappyBoard/GuestPosts');
+        if ($versionId < self::MIN_GUEST_POSTS_VERSION_ID)
+        {
+            throw new \RuntimeException(
+                'HappyBoard/GuestPosts 1.4.0 (version_id ' . self::MIN_GUEST_POSTS_VERSION_ID
+                . ') or newer is required for NCMEC pseudonym attribution; found version_id '
+                . $versionId . '. Upgrade GuestPosts before relying on NCMEC attribution.'
+            );
         }
 
         $class = 'HappyBoard\\GuestPosts\\Service\\Pseudonym\\IdentityAccess';

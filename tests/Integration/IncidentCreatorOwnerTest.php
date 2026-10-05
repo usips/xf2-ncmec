@@ -5,8 +5,10 @@ namespace USIPS\NCMEC\Tests\Integration;
 use USIPS\NCMEC\Entity\Incident;
 use USIPS\NCMEC\Job\AssociateContent;
 use USIPS\NCMEC\Job\AssociateUser;
+use USIPS\NCMEC\Preservation;
 use USIPS\NCMEC\Service\Incident\Creator;
 use USIPS\NCMEC\Service\Incident\ModeratorFlagger;
+use USIPS\NCMEC\SubmissionCleanup;
 use XF\Job\JobResult;
 
 /** Controllable Creator double for job failure-semantics tests. */
@@ -185,7 +187,7 @@ final class IncidentCreatorOwnerTest extends RuntimeTestCase
             'The flag cascade must link the real owner as an incident user.');
     }
 
-    public function testFlaggingPseudonymousContentWithTombstonedOwnerFailsClosed(): void
+    public function testFlaggingPseudonymousContentWithTombstonedOwnerFlagsWithPlaceholder(): void
     {
         $actorId = $this->subject();
         \XF::setVisitor(\XF::em()->find('XF:User', $actorId));
@@ -206,11 +208,28 @@ final class IncidentCreatorOwnerTest extends RuntimeTestCase
             $thrown = $e;
         }
 
+        // Locked decision: flag anyway with a placeholder owner, then fail loudly.
         self::assertNotNull($thrown,
-            'A mapped owner whose account is gone must error loudly, never degrade to the pseudonym.');
-        self::assertStringContainsString('no longer exists', $thrown->getMessage());
-        self::assertSame($incidentsBefore, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident'),
-            'A failed flag must not create a partially attributed incident.');
+            'A mapped owner whose account is gone must fail loudly after the evidence is recorded.');
+        self::assertStringContainsString('placeholder owner', $thrown->getMessage());
+        self::assertStringNotContainsString('member #' . $ownerId, $thrown->getMessage(),
+            'The loud failure must not serialize the raw owner id.');
+        self::assertStringNotContainsString('[deleted #' . $ownerId . ']', $thrown->getMessage());
+        self::assertSame($incidentsBefore + 1, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident'),
+            'Deleted-owner CSAM content is still flagged: the incident must be created.');
+
+        $incidentId = (int) \XF::db()->fetchOne('SELECT MAX(incident_id) FROM xf_usips_ncmec_incident');
+        $row = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $postId]);
+        self::assertNotNull($row, 'The evidence row must be recorded on the incident.');
+        self::assertSame($ownerId, (int) $row['user_id'], 'The raw owner id stays on the gated content row.');
+        self::assertSame('[deleted #' . $ownerId . ']', $row['username']);
+        self::assertSame(0, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_user
+            WHERE incident_id = ? AND user_id = ?', [$incidentId, $ownerId]),
+            'A deleted member cannot get a user-level association.');
+        self::assertGreaterThan(0, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_error_log
+            WHERE exception_type LIKE ? AND message LIKE ?', ['%ErrorException%', '%details withheld%']),
+            'The tombstoned flag must leave an operator alert (redacted by the pseudonym log layer).');
     }
 
     public function testFlaggingGuestPseudonymousContentKeepsGuestBehavior(): void
@@ -303,10 +322,266 @@ final class IncidentCreatorOwnerTest extends RuntimeTestCase
         self::assertNotNull($result);
         self::assertSame(JobResult::RESULT_FAILED, $result->result,
             'Per-user failures must turn the completed rebuild into a visible failure.');
-        $failedIds = array_map('intval', $result->data['failed_user_ids'] ?? []);
-        sort($failedIds);
-        self::assertSame([min($firstUser, $secondUser), max($firstUser, $secondUser)], $failedIds,
-            'Every failing user must be recorded while the rest of the batch still runs.');
+        $failureMessage = $result->exception ? $result->exception->getMessage() : '';
+        self::assertStringContainsString((string) $firstUser, $failureMessage);
+        self::assertStringContainsString((string) $secondUser, $failureMessage);
+        self::assertSame(min($firstUser, $secondUser) - 1, (int) ($result->data['start'] ?? 0),
+            'The retry data must rewind start so a reattempt revisits the failed ids.');
+        self::assertSame([], $result->data['failed_user_ids'] ?? null,
+            'The retry data must clear the recorded failures so a clean retry can complete.');
+
+        // A retry with the persisted data reprocesses the failed ids and, once
+        // the underlying failure is gone, completes instead of skipping them.
+        FailingIncidentCreator::$failUserCascade = false;
+        $retryResult = null;
+        $retryData = $result->data;
+        for ($step = 0; $step < 10; $step++)
+        {
+            $job = new AssociateUser(\XF::app(), 0, $retryData);
+            $retryResult = $job->run(0.1);
+            if ($retryResult->result !== JobResult::RESULT_RESUME)
+            {
+                break;
+            }
+            $retryData = $retryResult->data;
+        }
+
+        self::assertNotNull($retryResult);
+        self::assertSame(JobResult::RESULT_COMPLETED, $retryResult->result,
+            'The retried job must reprocess the failed ids and complete.');
+        foreach ([$firstUser, $secondUser] as $userId)
+        {
+            self::assertSame(1, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_user
+                WHERE incident_id = ? AND user_id = ?', [$fixture['incident_id'], $userId]),
+                'The retried job must associate the previously failed user.');
+        }
+    }
+
+    public function testAssociateContentReturnsOnlyRecordedItems(): void
+    {
+        $fixture = $this->caseFixture();
+        $incidentId = $fixture['incident_id'];
+
+        // Guest content (user_id=0, no mapping) records nothing and must not
+        // come back: callers close reports for every returned item.
+        [, $guestPostId] = $this->forumThreadPost(0, 'PlainGuest');
+        $guestAttachment = \XF::em()->find('XF:Attachment', $this->attachmentFor(0, 'post', $guestPostId));
+        self::assertNotNull($guestAttachment);
+
+        $memberId = $this->subject();
+        [, $memberPostId] = $this->forumThreadPost($memberId, 'MemberAuthor');
+        $memberAttachment = \XF::em()->find('XF:Attachment', $this->attachmentFor($memberId, 'post', $memberPostId));
+        self::assertNotNull($memberAttachment);
+
+        $returned = $this->creator($incidentId)->associateContent([$guestAttachment, $memberAttachment]);
+        $returnedKeys = [];
+        foreach ($returned as $item)
+        {
+            $returnedKeys[] = $item['content_type'] . '-' . $item['content_id'];
+        }
+
+        self::assertContains('post-' . $memberPostId, $returnedKeys,
+            'Recorded content must be returned for report closing.');
+        self::assertNotContains('post-' . $guestPostId, $returnedKeys,
+            'Skipped content must not be returned; nothing was recorded for it.');
+        self::assertSame(0, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $guestPostId]));
+    }
+
+    public function testPlaceholderBylineNeverReplacesRecordedUsername(): void
+    {
+        $fixture = $this->caseFixture();
+        $incidentId = $fixture['incident_id'];
+
+        $ownerId = $this->subject();
+        $ownerName = \XF::db()->fetchOne('SELECT username FROM xf_user WHERE user_id = ?', $ownerId);
+        [, $postId] = $this->pseudonymPost($ownerId, 'Orange Cow');
+
+        // Record the real byline while the account exists.
+        $this->creator($incidentId)->associateContentByIds([
+            ['content_type' => 'post', 'content_id' => $postId, 'user_id' => 0, 'username' => 'Orange Cow'],
+        ]);
+        $row = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $postId]);
+        self::assertSame($ownerName, $row['username']);
+
+        // After the account is gone, re-association must not overwrite it.
+        $this->tombstone($ownerId);
+        $this->creator($incidentId)->associateContentByIds([
+            ['content_type' => 'post', 'content_id' => $postId, 'user_id' => 0, 'username' => 'Orange Cow'],
+        ]);
+        $row = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $postId]);
+        self::assertSame($ownerId, (int) $row['user_id']);
+        self::assertSame($ownerName, $row['username'],
+            'A placeholder byline must never replace a recorded real username.');
+
+        // Same guarantee through the attachment-driven association path.
+        $secondOwnerId = $this->subject();
+        $secondOwnerName = \XF::db()->fetchOne('SELECT username FROM xf_user WHERE user_id = ?', $secondOwnerId);
+        [, $secondPostId] = $this->pseudonymPost($secondOwnerId, 'Purple Teapot');
+        $attachment = \XF::em()->find('XF:Attachment', $this->attachmentFor($this->subject(), 'post', $secondPostId));
+        self::assertNotNull($attachment);
+
+        $this->creator($incidentId)->associateContent([$attachment]);
+        $row = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $secondPostId]);
+        self::assertSame($secondOwnerName, $row['username']);
+
+        $this->tombstone($secondOwnerId);
+        \XF::em()->clearEntityCache();
+        $this->creator($incidentId)->associateContent([$attachment]);
+        $row = \XF::db()->fetchRow('SELECT * FROM xf_usips_ncmec_incident_content
+            WHERE incident_id = ? AND content_type = ? AND content_id = ?', [$incidentId, 'post', $secondPostId]);
+        self::assertSame($secondOwnerName, $row['username'],
+            'The attachment-driven path must also keep the recorded real username.');
+    }
+
+    public function testCloseReportsForContentResolvesPseudonymousFirstPostOwner(): void
+    {
+        $actorId = $this->subject();
+        \XF::setVisitor(\XF::em()->find('XF:User', $actorId));
+        $fixture = $this->caseFixture();
+        $incidentId = $fixture['incident_id'];
+
+        $ownerId = $this->subject();
+        [$threadId, $postId] = $this->pseudonymPost($ownerId, 'Orange Cow');
+
+        $reportId = $this->insert('xf_report', [
+            'content_type' => 'post',
+            'content_id' => $postId,
+            'content_user_id' => 0,
+            'content_info' => '',
+            'first_report_date' => \XF::$time,
+            'report_state' => 'open',
+            'assigned_user_id' => 0,
+            'last_modified_date' => \XF::$time,
+        ]);
+
+        // The thread item carries the privately resolved owner id while the
+        // first post publicly stores user_id=0; the owner check must resolve
+        // the mapping instead of comparing 0 to the real owner id.
+        $this->creator($incidentId)->closeReportsForContent([
+            ['content_type' => 'thread', 'content_id' => $threadId, 'user_id' => $ownerId],
+        ]);
+
+        self::assertSame('resolved', \XF::db()->fetchOne('SELECT report_state FROM xf_report WHERE report_id = ?', $reportId),
+            'The first-post report must close when the pseudonym mapping names the thread owner.');
+        self::assertGreaterThan(0, (int) \XF::db()->fetchOne('SELECT COUNT(*) FROM xf_report_comment WHERE report_id = ?', $reportId),
+            'The closure must leave an incident reference comment.');
+    }
+
+    public function testFlagQueuesAssociationJobsWithContentIdsOnly(): void
+    {
+        $actorId = $this->subject();
+        \XF::setVisitor(\XF::em()->find('XF:User', $actorId));
+        $ownerId = $this->subject();
+        $ownerName = \XF::db()->fetchOne('SELECT username FROM xf_user WHERE user_id = ?', $ownerId);
+        [, $postId] = $this->pseudonymPost($ownerId, 'Orange Cow');
+        $post = \XF::em()->find('XF:Post', $postId);
+        self::assertNotNull($post);
+
+        $incident = (new ModeratorFlagger(\XF::app(), $post))->flag();
+        self::assertInstanceOf(Incident::class, $incident);
+
+        $jobs = \XF::db()->fetchAll('SELECT * FROM xf_job WHERE execute_class = ?', 'USIPS\NCMEC:AssociateContent');
+        self::assertNotEmpty($jobs, 'Flagging must queue the content association job.');
+        foreach ($jobs as $job)
+        {
+            self::assertStringNotContainsString($ownerName, $job['execute_data'],
+                'Job payloads must never serialize the real owner username.');
+            $data = unserialize($job['execute_data']);
+            self::assertIsArray($data['content_items'] ?? null);
+            foreach ($data['content_items'] as $item)
+            {
+                self::assertArrayNotHasKey('user_id', $item,
+                    'Job payloads must never serialize the real owner id.');
+                self::assertArrayNotHasKey('username', $item);
+                self::assertArrayHasKey('content_type', $item);
+                self::assertArrayHasKey('content_id', $item);
+            }
+        }
+    }
+
+    public function testApprovalQueueOffersFlagCsamForPseudonymousPost(): void
+    {
+        $actorId = $this->subject();
+        \XF::setVisitor(\XF::em()->find('XF:User', $actorId));
+
+        $ownerId = $this->subject();
+        [, $postId] = $this->pseudonymPost($ownerId, 'Orange Cow');
+        $this->insert('xf_approval_queue', ['content_type' => 'post', 'content_id' => $postId, 'content_date' => \XF::$time]);
+        $queueItem = \XF::em()->find('XF:ApprovalQueue', ['content_type' => 'post', 'content_id' => $postId]);
+        self::assertNotNull($queueItem);
+
+        $actions = $queueItem->getDefaultActions();
+        self::assertArrayHasKey('flag_csam', $actions,
+            'A pseudonymous post (user_id=0) with a member mapping must offer Flag as CSAM.');
+
+        // A guest post without a member mapping keeps the action hidden.
+        [, $guestPostId] = $this->forumThreadPost(0, 'PlainGuest');
+        $this->insert('xf_approval_queue', ['content_type' => 'post', 'content_id' => $guestPostId, 'content_date' => \XF::$time]);
+        $guestQueueItem = \XF::em()->find('XF:ApprovalQueue', ['content_type' => 'post', 'content_id' => $guestPostId]);
+        self::assertNotNull($guestQueueItem);
+        self::assertArrayNotHasKey('flag_csam', $guestQueueItem->getDefaultActions(),
+            'Plain guest content has no flaggable owner and stays unchanged.');
+    }
+
+    public function testSubmissionCleanupHonorsPseudonymPostAuthorHold(): void
+    {
+        $db = \XF::db();
+        $fixture = $this->caseFixture();
+        $ownerId = $this->subject();
+        [, $postId] = $this->pseudonymPost($ownerId, 'Orange Cow');
+        $attachmentId = $this->attachmentFor($this->subject(), 'post', $postId);
+        $dataId = (int) $db->fetchOne('SELECT data_id FROM xf_attachment WHERE attachment_id = ?', $attachmentId);
+
+        // An unrelated case holds the pseudonymous author.
+        $otherCaseId = $this->insert('xf_usips_ncmec_case', ['title' => 'Unrelated hold case', 'user_id' => 0,
+            'username' => 'System', 'incident_type' => 'Child Pornography (possession, manufacture, and distribution)',
+            'report_annotations' => '[]']);
+        $otherIncidentId = $this->insert('xf_usips_ncmec_incident', ['case_id' => $otherCaseId,
+            'title' => 'Unrelated hold incident', 'user_id' => 0, 'username' => 'System']);
+        $this->insert('xf_usips_ncmec_incident_user', ['incident_id' => $otherIncidentId,
+            'user_id' => $ownerId, 'username' => 'HeldOwner']);
+
+        $reportId = $this->insert('xf_usips_ncmec_report', ['case_id' => $fixture['case_id'],
+            'subject_user_id' => $fixture['user_id']]);
+        $report = \XF::em()->find('USIPS\NCMEC:Report', $reportId);
+        $attachment = \XF::em()->find('XF:Attachment', $attachmentId);
+        self::assertNotNull($report);
+        self::assertNotNull($attachment);
+
+        // Scope a submission cleanup for this exact attachment entity, as
+        // SubmissionCleanup::run() does during real cleanup.
+        $cleanup = new SubmissionCleanup(\XF::app(), $report);
+        $activeProperty = new \ReflectionProperty(SubmissionCleanup::class, 'active');
+        $activeProperty->setAccessible(true);
+        $previousActive = $activeProperty->getValue();
+        foreach (['caseId' => $fixture['case_id'], 'subjectIds' => [$fixture['user_id']], 'entity' => $attachment] as $field => $value)
+        {
+            $property = new \ReflectionProperty(SubmissionCleanup::class, $field);
+            $property->setAccessible(true);
+            $property->setValue($cleanup, $value);
+        }
+        $active = $previousActive;
+        $active[spl_object_id($attachment)] = $cleanup;
+        $activeProperty->setValue(null, $active);
+
+        try
+        {
+            $preservation = new Preservation($db, $attachment);
+            self::assertTrue($preservation->isAttachmentPreserved($attachmentId, $dataId, 'post', $postId),
+                'Cleanup must retain attachments on a pseudonymous post whose author has another hold.');
+
+            $db->delete('xf_usips_ncmec_incident_user', 'incident_id = ?', $otherIncidentId);
+            self::assertFalse($preservation->isAttachmentPreserved($attachmentId, $dataId, 'post', $postId),
+                'Without another hold, the attachment is not preserved by the pseudonymous author.');
+        }
+        finally
+        {
+            $activeProperty->setValue(null, $previousActive);
+        }
     }
 
     private function swapIncidentCreator(): void

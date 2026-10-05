@@ -9,6 +9,11 @@
     "faq_url": "",
     "support_url": "",
     "extra_urls": [],
-    "require": [],
+    "require": {
+        "HappyBoard/GuestPosts": [
+            9,
+            "HappyBoard GuestPosts 1.4.0+"
+        ]
+    },
     "icon": ""
 }

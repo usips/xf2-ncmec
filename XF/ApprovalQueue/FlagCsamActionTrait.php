@@ -19,7 +19,10 @@ trait FlagCsamActionTrait
         }
         catch (\Throwable $e)
         {
+            // Mandatory reporting: leave a distinct operator alert and let the
+            // failure reach the moderator; never report a silent success.
             \XF::logException($e, false, 'Failed to flag CSAM content: ');
+            throw $e;
         }
     }
 }
