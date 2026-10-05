@@ -3,6 +3,7 @@
 namespace USIPS\NCMEC\Job;
 
 use XF\Job\AbstractJob;
+use XF\Job\JobResult;
 
 class AssociateAttachmentData extends AbstractJob
 {
@@ -54,8 +55,10 @@ class AssociateAttachmentData extends AbstractJob
                 $creator->deleteContent($associatedItems);
             }
         } catch (\Exception $e) {
-            // Log the error but don't fail the job
-            \XF::logError('NCMEC AssociateAttachmentData job failed: ' . $e->getMessage());
+            // A partially recorded batch must surface as a failed job, never a
+            // silent completion; the failed-job record keeps the data for retry.
+            \XF::logException($e, false, 'NCMEC AssociateAttachmentData job failed: ');
+            return JobResult::newFailed($this->jobId, $this->data, $e);
         }
 
         return $this->complete();

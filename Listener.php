@@ -30,6 +30,7 @@ class Listener
         }
         $preservation = new Preservation($entity->db(), $entity);
         $preserved = ($contentType === 'thread' && $preservation->isThreadPreserved($contentId))
+            || ($contentType === 'post' && $preservation->isPseudonymPostAuthorPreserved($contentId))
             || ($contentId && $preservation->isContentPreserved($contentType, $contentId))
             || $preservation->isUserPreserved($userId);
 

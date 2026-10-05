@@ -108,36 +108,60 @@ class Creator extends AbstractService
             return;
         }
 
+        $identityAccess = $this->pseudonymIdentityAccess();
+        $uploaderIdsByDataId = $identityAccess
+            ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($dataIds)
+            : [];
         $userIds = [];
+        $failures = [];
 
         foreach ($attachmentDataSet as $data)
         {
-            if (!$data->user_id)
+            $dataId = (int) $data->data_id;
+            try
             {
-                continue;
+                $userId = array_key_exists($dataId, $uploaderIdsByDataId)
+                    ? (int) $uploaderIdsByDataId[$dataId]
+                    : (int) $data->user_id;
+                if (!$userId)
+                {
+                    continue;
+                }
+
+                $user = $data->User && (int) $data->User->user_id === $userId
+                    ? $data->User
+                    : $this->em()->find('XF:User', $userId);
+                $username = $user
+                    ? Str::substr($user->username, 0, 50)
+                    : $this->deletedOwnerUsername($userId);
+
+                $created = $attachmentManager->addAttachmentToIncident(
+                    $this->incident->incident_id,
+                    $dataId,
+                    $userId,
+                    $username
+                );
+
+                if ($created)
+                {
+                    $attachmentManager->updateIncidentCount($dataId);
+                }
+
+                $userIds[] = $userId;
             }
-
-            $username = $data->User ? $data->User->username : '';
-
-            $created = $attachmentManager->addAttachmentToIncident(
-                $this->incident->incident_id,
-                $data->data_id,
-                $data->user_id,
-                Str::substr($username, 0, 50)
-            );
-
-            if ($created)
+            catch (\Throwable $e)
             {
-                $attachmentManager->updateIncidentCount($data->data_id);
+                $failures[] = 'attachment data #' . $dataId;
+                \XF::logException($e, false, 'NCMEC incident attachment association failed for data #' . $dataId . ': ');
             }
-
-            $userIds[] = $data->user_id;
         }
 
         if ($userIds)
         {
             $this->associateUsersByIds(array_unique($userIds));
         }
+
+        $this->throwIfAssociationFailed($failures);
     }
 
     // User association methods
@@ -146,16 +170,30 @@ class Creator extends AbstractService
      */
     public function associateAttachmentUsers(iterable $attachments)
     {
-        $userIds = [];
-
+        $attachmentList = [];
+        $dataIds = [];
         foreach ($attachments as $attachment)
         {
             if (!$attachment instanceof Attachment || !$attachment->Data)
             {
                 continue;
             }
+            $attachmentList[] = $attachment;
+            $dataIds[] = (int) $attachment->Data->data_id;
+        }
 
-            $userId = (int) $attachment->Data->user_id;
+        $identityAccess = $this->pseudonymIdentityAccess();
+        $uploaderIdsByDataId = $identityAccess
+            ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($dataIds)
+            : [];
+        $userIds = [];
+
+        foreach ($attachmentList as $attachment)
+        {
+            $dataId = (int) $attachment->Data->data_id;
+            $userId = array_key_exists($dataId, $uploaderIdsByDataId)
+                ? (int) $uploaderIdsByDataId[$dataId]
+                : (int) $attachment->Data->user_id;
             if ($userId)
             {
                 $userIds[] = $userId;
@@ -329,40 +367,113 @@ class Creator extends AbstractService
             }
         }
 
+        $postIds = [];
+        foreach ($contentKeys as $data)
+        {
+            if ($data['content_type'] === 'post')
+            {
+                $postIds[] = (int) $data['content_id'];
+            }
+        }
+        $identityAccess = $this->pseudonymIdentityAccess();
+        $authorIdsByPostId = ($identityAccess && $postIds)
+            ? $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation($postIds)
+            : [];
+        $userIds = [];
+        $failures = [];
+
         foreach ($contentKeys as $key => $data)
         {
-            $entity = $this->getContentEntity($data['content_type']);
-            if (!$entity)
+            try
             {
-                continue;
-            }
+                $entity = $this->getContentEntity($data['content_type']);
+                if (!$entity)
+                {
+                    continue;
+                }
 
-            $content = $this->em()->find($entity, $data['content_id']);
-            if (!$content)
+                $content = $this->em()->find($entity, $data['content_id']);
+                if (!$content)
+                {
+                    continue;
+                }
+
+                $contentId = (int) $data['content_id'];
+                $hasPseudonymMapping = $data['content_type'] === 'post'
+                    && array_key_exists($contentId, $authorIdsByPostId);
+                $userId = $hasPseudonymMapping
+                    ? (int) $authorIdsByPostId[$contentId]
+                    : (int) $content->user_id;
+                if (!$userId)
+                {
+                    continue;
+                }
+                $user = $content->User && (int) $content->User->user_id === $userId
+                    ? $content->User
+                    : $this->em()->find('XF:User', $userId);
+                $username = $user
+                    ? Str::substr($user->username, 0, 50)
+                    : $this->deletedOwnerUsername($userId);
+
+                // Refresh stale public-owner rows so an earlier zero-owner association
+                // cannot survive after the private NCMEC attribution is available.
+                $existing = $this->finder('USIPS\NCMEC:IncidentContent')
+                    ->where('incident_id', $this->incident->incident_id)
+                    ->where('content_type', $data['content_type'])
+                    ->where('content_id', $data['content_id'])
+                    ->fetchOne();
+                if ($existing)
+                {
+                    $changed = false;
+                    if ((int) $existing->user_id !== $userId)
+                    {
+                        $existing->user_id = $userId;
+                        $changed = true;
+                    }
+                    if ($existing->username !== $username)
+                    {
+                        $existing->username = $username;
+                        $changed = true;
+                    }
+                    if ($changed)
+                    {
+                        $existing->save();
+                    }
+                }
+                else
+                {
+                    $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
+                    $incidentContent->incident_id = $this->incident->incident_id;
+                    $incidentContent->content_type = $data['content_type'];
+                    $incidentContent->content_id = $data['content_id'];
+                    $incidentContent->user_id = $userId;
+                    $incidentContent->username = $username;
+                    $incidentContent->save();
+                }
+
+                // Only a private pseudonym attribution authorizes linking the
+                // author as an incident user here. Public content authors are
+                // linked by the caller's own user-association step; flagging
+                // every public author of attachment-bearing content over-links.
+                if ($hasPseudonymMapping)
+                {
+                    $userIds[] = $userId;
+                }
+            }
+            catch (\Throwable $e)
             {
-                continue;
+                $failures[] = $data['content_type'] . ' #' . (int) $data['content_id'];
+                \XF::logException($e, false, 'NCMEC incident content association failed for '
+                    . $data['content_type'] . ' #' . (int) $data['content_id'] . ': ');
             }
-
-            // Check for existing incident content to avoid duplicates
-            $existing = $this->finder('USIPS\NCMEC:IncidentContent')
-                ->where('incident_id', $this->incident->incident_id)
-                ->where('content_type', $data['content_type'])
-                ->where('content_id', $data['content_id'])
-                ->fetchOne();
-
-            if ($existing)
-            {
-                continue;
-            }
-
-            $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
-            $incidentContent->incident_id = $this->incident->incident_id;
-            $incidentContent->content_type = $data['content_type'];
-            $incidentContent->content_id = $data['content_id'];
-            $incidentContent->user_id = $content->user_id;
-            $incidentContent->username = \XF\Util\Str::substr($content->User->username, 0, 50);
-            $incidentContent->save();
         }
+
+        if ($userIds)
+        {
+            $this->associateUsersByIds(array_unique($userIds));
+        }
+
+        $this->throwIfAssociationFailed($failures);
 
         return array_values($contentKeys);
     }
@@ -373,81 +484,118 @@ class Creator extends AbstractService
     public function associateContentByIds(array $contentItems)
     {
         $pendingUserIds = [];
-
+        $postIds = [];
         foreach ($contentItems as $contentData)
         {
-            if (empty($contentData['content_type']) || empty($contentData['content_id']))
+            if (($contentData['content_type'] ?? null) === 'post' && !empty($contentData['content_id']))
             {
-                continue;
+                $postIds[] = (int) $contentData['content_id'];
             }
+        }
+        $identityAccess = $this->pseudonymIdentityAccess();
+        $authorIdsByPostId = ($identityAccess && $postIds)
+            ? $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation($postIds)
+            : [];
 
-            $contentType = $contentData['content_type'];
-            $contentId = (int) $contentData['content_id'];
-            $userId = isset($contentData['user_id']) ? (int) $contentData['user_id'] : 0;
-            $username = $contentData['username'] ?? '';
-
-            if (!$userId || $username === '')
+        $failures = [];
+        foreach ($contentItems as $contentData)
+        {
+            try
             {
-                $entity = $this->findContentEntityInstance($contentType, $contentId);
-                if ($entity)
+                if (empty($contentData['content_type']) || empty($contentData['content_id']))
                 {
-                    $owner = $this->resolveContentOwner($entity);
-                    if ($owner)
+                    continue;
+                }
+
+                $contentType = $contentData['content_type'];
+                $contentId = (int) $contentData['content_id'];
+                $userId = isset($contentData['user_id']) ? (int) $contentData['user_id'] : 0;
+                $username = $contentData['username'] ?? '';
+                if ($contentType === 'post' && array_key_exists($contentId, $authorIdsByPostId)
+                    && (int) $authorIdsByPostId[$contentId] > 0)
+                {
+                    $userId = (int) $authorIdsByPostId[$contentId];
+                    $author = $this->em()->find('XF:User', $userId);
+                    $username = $author
+                        ? Str::substr($author->username, 0, 50)
+                        : $this->deletedOwnerUsername($userId);
+                }
+
+                if (!$userId || $username === '')
+                {
+                    $entity = $this->findContentEntityInstance($contentType, $contentId);
+                    if ($entity)
                     {
-                        if (!$userId)
+                        $owner = $this->resolveContentOwner($entity);
+                        if ($owner)
                         {
-                            $userId = $owner->user_id;
-                        }
-                        if ($username === '')
-                        {
-                            $username = Str::substr($owner->username, 0, 50);
+                            if (!$userId)
+                            {
+                                $userId = $owner->user_id;
+                            }
+                            if ($username === '')
+                            {
+                                $username = Str::substr($owner->username, 0, 50);
+                            }
                         }
                     }
                 }
-            }
 
-            if (!$userId)
-            {
-                continue;
-            }
-
-            if ($userId)
-            {
-                $pendingUserIds[] = $userId;
-            }
-
-            $username = Str::substr($username, 0, 50);
-
-            $existing = $this->finder('USIPS\NCMEC:IncidentContent')
-                ->where('incident_id', $this->incident->incident_id)
-                ->where('content_type', $contentType)
-                ->where('content_id', $contentId)
-                ->fetchOne();
-
-            if ($existing)
-            {
-                if ($existing->username !== $username)
+                if (!$userId)
                 {
-                    $existing->username = $username;
-                    $existing->save();
+                    continue;
+                }
+                if ($username === '')
+                {
+                    // The preserved owner account no longer exists; keep the
+                    // attribution instead of recording an empty byline.
+                    $username = $this->deletedOwnerUsername($userId);
                 }
 
-                continue;
-            }
+                $pendingUserIds[] = $userId;
 
-            $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
-            $incidentContent->incident_id = $this->incident->incident_id;
-            $incidentContent->content_type = $contentType;
-            $incidentContent->content_id = $contentId;
-            $incidentContent->user_id = $userId;
-            $incidentContent->username = $username;
-            $incidentContent->save();
+                $username = Str::substr($username, 0, 50);
+
+                $existing = $this->finder('USIPS\NCMEC:IncidentContent')
+                    ->where('incident_id', $this->incident->incident_id)
+                    ->where('content_type', $contentType)
+                    ->where('content_id', $contentId)
+                    ->fetchOne();
+
+                if ($existing)
+                {
+                    if ((int) $existing->user_id !== $userId || $existing->username !== $username)
+                    {
+                        $existing->user_id = $userId;
+                        $existing->username = $username;
+                        $existing->save();
+                    }
+
+                    continue;
+                }
+
+                $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
+                $incidentContent->incident_id = $this->incident->incident_id;
+                $incidentContent->content_type = $contentType;
+                $incidentContent->content_id = $contentId;
+                $incidentContent->user_id = $userId;
+                $incidentContent->username = $username;
+                $incidentContent->save();
+            }
+            catch (\Throwable $e)
+            {
+                $failures[] = ($contentData['content_type'] ?? '?') . ' #' . (int) ($contentData['content_id'] ?? 0);
+                \XF::logException($e, false, 'NCMEC incident content association failed for '
+                    . ($contentData['content_type'] ?? '?') . ' #' . (int) ($contentData['content_id'] ?? 0) . ': ');
+            }
         }
 
         if ($pendingUserIds)
         {
             $this->associateUsersByIds(array_unique($pendingUserIds));
         }
+
+        $this->throwIfAssociationFailed($failures);
     }
 
     /**
@@ -463,12 +611,17 @@ class Creator extends AbstractService
 
         $prepared = [];
         $attachmentDataIds = [];
+        $postIds = [];
         $userIds = [];
 
         foreach ($normalized as $item)
         {
             $contentType = $item['content_type'];
             $contentId = $item['content_id'];
+            if ($contentType === 'post')
+            {
+                $postIds[] = $contentId;
+            }
 
             $entity = $this->findContentEntityInstance($contentType, $contentId);
             if (!$entity)
@@ -526,6 +679,33 @@ class Creator extends AbstractService
                     $userIds[] = (int) $attachment->Data->user_id;
                 }
             }
+        }
+
+        $identityAccess = $this->pseudonymIdentityAccess();
+        if ($identityAccess && $postIds)
+        {
+            $authorIdsByPostId = $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation($postIds);
+            foreach ($prepared as &$item)
+            {
+                $postId = (int) $item['content_id'];
+                if ($item['content_type'] !== 'post' || !array_key_exists($postId, $authorIdsByPostId)
+                    || (int) $authorIdsByPostId[$postId] < 1)
+                {
+                    continue;
+                }
+
+                $userId = (int) $authorIdsByPostId[$postId];
+                $item['user_id'] = $userId;
+                $userIds[] = $userId;
+                $author = $this->em()->find('XF:User', $userId);
+                $item['username'] = $author ? Str::substr($author->username, 0, 50) : '';
+            }
+            unset($item);
+        }
+        if ($identityAccess && $attachmentDataIds)
+        {
+            $userIds = array_merge($userIds,
+                $identityAccess->attachmentOwnerIdsForPreservation($attachmentDataIds));
         }
 
         if ($prepared)
@@ -794,6 +974,35 @@ class Creator extends AbstractService
             }
         }
 
+        $identityAccess = $this->pseudonymIdentityAccess();
+        if ($identityAccess)
+        {
+            $cutoffTime = $timeLimitSeconds > 0 ? max(0, \XF::$time - $timeLimitSeconds) : 0;
+            $knownPosts = [];
+            foreach ($contentItems as $contentItem)
+            {
+                if (($contentItem['content_type'] ?? null) === 'post')
+                {
+                    $knownPosts[(int) $contentItem['content_id']] = true;
+                }
+            }
+            foreach ($identityAccess->postIdsForMemberPreservation($userId, $cutoffTime) as $postId)
+            {
+                $postId = (int) $postId;
+                if ($postId > 0 && !isset($knownPosts[$postId]))
+                {
+                    $contentItems[] = [
+                        'content_type' => 'post',
+                        'content_id' => $postId,
+                        'user_id' => $userId,
+                        'username' => Str::substr($user->username, 0, 50),
+                        'date' => null,
+                    ];
+                    $knownPosts[$postId] = true;
+                }
+            }
+        }
+
         return $contentItems;
     }
 
@@ -831,7 +1040,43 @@ class Creator extends AbstractService
             $dataIds[] = $data->data_id;
         }
 
-        return $dataIds;
+        $identityAccess = $this->pseudonymIdentityAccess();
+        if ($identityAccess)
+        {
+            $cutoffTime = $timeLimitSeconds > 0 ? max(0, \XF::$time - $timeLimitSeconds) : 0;
+            $dataIds = array_merge($dataIds,
+                $identityAccess->attachmentDataIdsForMemberPreservation($userId, $cutoffTime));
+        }
+
+        return array_values(array_unique(array_map('intval', $dataIds)));
+    }
+
+    /** Placeholder byline for preserved attribution whose owner account is gone. */
+    protected function deletedOwnerUsername(int $userId): string
+    {
+        return '[deleted #' . $userId . ']';
+    }
+
+    /**
+     * Item-level failures surface only after the rest of the batch was
+     * recorded; completing silently would lose evidence without any trace.
+     *
+     * @param string[] $failures
+     */
+    protected function throwIfAssociationFailed(array $failures): void
+    {
+        if ($failures)
+        {
+            throw new \RuntimeException(
+                'NCMEC incident ' . $this->incident->incident_id . ' association failed for: '
+                . implode(', ', $failures)
+            );
+        }
+    }
+
+    protected function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess(\XF::app()->db());
     }
 
     /**

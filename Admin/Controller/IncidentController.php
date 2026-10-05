@@ -86,13 +86,38 @@ class IncidentController extends AbstractController
             }
             $attachmentsChecked = $attachments->keys();
 
-            // Get unique user IDs from attachment data
+            // Resolve attachment owners for this NCMEC-only selection view.
+            $selectedDataIds = [];
+            foreach ($attachments as $attachment)
+            {
+                if ($attachment->Data)
+                {
+                    $selectedDataIds[] = (int) $attachment->Data->data_id;
+                }
+            }
+            $identityAccess = $this->pseudonymIdentityAccess();
+            $mappedOwners = $identityAccess
+                ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($selectedDataIds)
+                : [];
+
+            // Get unique uploader IDs from attachment data or private pseudonym provenance.
             $userIds = [];
             foreach ($attachments as $attachment)
             {
-                $userIds[] = $attachment->Data->user_id;
+                if (!$attachment->Data)
+                {
+                    continue;
+                }
+                $dataId = (int) $attachment->Data->data_id;
+                $userId = array_key_exists($dataId, $mappedOwners)
+                    ? (int) $mappedOwners[$dataId]
+                    : (int) $attachment->Data->user_id;
+                if ($userId > 0)
+                {
+                    $userIds[] = $userId;
+                }
             }
-            $userIds = array_unique($userIds);
+            $userIds = array_values(array_unique($userIds));
 
             // Load users
             $users = $this->finder('XF:User')->where('user_id', $userIds)->fetch();
@@ -105,21 +130,63 @@ class IncidentController extends AbstractController
             }
             foreach ($attachments as $attachment)
             {
-                $attachmentsByUser[$attachment->Data->user_id][$attachment->attachment_id] = $attachment;
+                if (!$attachment->Data)
+                {
+                    continue;
+                }
+                $dataId = (int) $attachment->Data->data_id;
+                $userId = array_key_exists($dataId, $mappedOwners)
+                    ? (int) $mappedOwners[$dataId]
+                    : (int) $attachment->Data->user_id;
+                if ($userId > 0 && isset($attachmentsByUser[$userId]))
+                {
+                    $attachmentsByUser[$userId][$attachment->attachment_id] = $attachment;
+                }
             }
 
-            // Load last 20 attachments for each user
+            // Load each existing user's most recent uploads, including sanitized data IDs.
             $suppliedIds = array_column($attachments->toArray(), 'attachment_id');
             foreach ($users as $user)
             {
                 $recent = $this->finder('XF:Attachment')
                     ->where('Data.user_id', $user->user_id)
-                    ->with('Data')
+                    ->with(['Data', 'Data.User'])
                     ->order('attach_date', 'DESC')
                     ->limit(100)
                     ->fetch();
 
+                $recentById = [];
                 foreach ($recent as $attachment)
+                {
+                    $recentById[(int) $attachment->attachment_id] = $attachment;
+                }
+                if ($identityAccess)
+                {
+                    $mappedDataIds = $identityAccess->attachmentDataIdsForMemberIncidentSelection(
+                        (int) $user->user_id,
+                        100
+                    );
+                    if ($mappedDataIds)
+                    {
+                        $mappedRecent = $this->finder('XF:Attachment')
+                            ->where('data_id', $mappedDataIds)
+                            ->with(['Data', 'Data.User'])
+                            ->fetch();
+                        foreach ($mappedRecent as $attachment)
+                        {
+                            $recentById[(int) $attachment->attachment_id] = $attachment;
+                        }
+                    }
+                }
+                $recent = array_values($recentById);
+                usort($recent, static function ($a, $b): int
+                {
+                    $aDate = (int) ($a->Data->upload_date ?? $a->attach_date);
+                    $bDate = (int) ($b->Data->upload_date ?? $b->attach_date);
+                    return ($bDate <=> $aDate) ?: ((int) $b->attachment_id <=> (int) $a->attachment_id);
+                });
+
+                foreach (array_slice($recent, 0, 100) as $attachment)
                 {
                     if (in_array($attachment->attachment_id, $suppliedIds))
                     {
@@ -192,13 +259,6 @@ class IncidentController extends AbstractController
                 if (!$incident)
                 {
                     // Check for auto-append
-                    $userIds = [];
-                    foreach ($attachments as $attachment)
-                    {
-                        $userIds[] = $attachment->Data->user_id;
-                    }
-                    $userIds = array_unique($userIds);
-                    
                     if (count($userIds) === 1)
                     {
                         $incident = $this->findOpenIncidentForUser(reset($userIds));
@@ -510,6 +570,11 @@ class IncidentController extends AbstractController
             ->where('finalized_on', null)
             ->order('created_date', 'DESC')
             ->fetch();
+    }
+
+    protected function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess(XF::db());
     }
 
     protected function findOpenIncidentForUser($userId)

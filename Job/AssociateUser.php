@@ -4,6 +4,7 @@ namespace USIPS\NCMEC\Job;
 
 use USIPS\NCMEC\Util\TimeLimit;
 use XF\Job\AbstractRebuildJob;
+use XF\Job\JobResult;
 
 class AssociateUser extends AbstractRebuildJob
 {
@@ -14,6 +15,7 @@ class AssociateUser extends AbstractRebuildJob
         'incident_id' => 0,
         'user_ids' => [], // Array of user IDs to associate
         'time_limit_seconds' => -1,
+        'failed_user_ids' => [],
     ];
 
     protected function getNextIds($start, $batch)
@@ -33,7 +35,7 @@ class AssociateUser extends AbstractRebuildJob
     protected function rebuildById($id)
     {
         $incidentId = $this->data['incident_id'];
-    $timeLimitSeconds = TimeLimit::resolve($this->data['time_limit_seconds'] ?? null);
+        $timeLimitSeconds = TimeLimit::resolve($this->data['time_limit_seconds'] ?? null);
 
         if (!$incidentId)
         {
@@ -52,10 +54,27 @@ class AssociateUser extends AbstractRebuildJob
 
         try {
             $creator->associateUserCascade($id, $timeLimitSeconds);
-        } catch (\Exception $e) {
-            // Log the error but continue with other users
-            \XF::logError('NCMEC AssociateUser job failed for user ' . $id . ': ' . $e->getMessage());
+        } catch (\Throwable $e) {
+            // Isolate the failing user so the rest of the batch still runs; the
+            // collected IDs turn the final result into a visible failure.
+            \XF::logException($e, false, 'NCMEC AssociateUser job failed for user ' . $id . ': ');
+            $this->data['failed_user_ids'][] = (int) $id;
         }
+    }
+
+    public function run($maxRunTime)
+    {
+        $result = parent::run($maxRunTime);
+
+        if ($result->result === JobResult::RESULT_COMPLETED && !empty($this->data['failed_user_ids']))
+        {
+            $failedIds = array_values(array_unique(array_map('intval', $this->data['failed_user_ids'])));
+            return JobResult::newFailed($this->jobId, $this->data, new \RuntimeException(
+                'NCMEC AssociateUser failed for user ids: ' . implode(', ', $failedIds)
+            ));
+        }
+
+        return $result;
     }
 
     protected function getUserPromotionService()

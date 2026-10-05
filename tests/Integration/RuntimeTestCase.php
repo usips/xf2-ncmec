@@ -187,6 +187,10 @@ abstract class RuntimeTestCase extends TestCase
     private $originalServiceFactory;
     private $previousVisitor;
     private int $previousTime;
+    private bool $pseudonymLogStateSaved = false;
+    private $previousMarkedRequests;
+    private $previousBoundApps;
+    private bool $createdInstallLock = false;
 
     protected function setUp(): void
     {
@@ -196,6 +200,27 @@ abstract class RuntimeTestCase extends TestCase
         foreach (['xf_usips_ncmec_case', 'xf_usips_ncmec_incident', 'xf_usips_ncmec_report_file'] as $table)
         {
             self::assertTrue(\XF::db()->getSchemaManager()->tableExists($table), 'Install NCMEC migrations: ' . $table);
+        }
+        if (class_exists(\HappyBoard\GuestPosts\Service\Pseudonym\SpamLogPrivacy::class))
+        {
+            // IdentityAccess marks the shared CLI request pseudonymous, and the
+            // error wrapper redacts later log output while the mark stands. Save
+            // the process-global marker so a test cannot redact a later test's
+            // expected error-log rows in the same PHPUnit process.
+            $markedRequests = new \ReflectionProperty(\HappyBoard\GuestPosts\Service\Pseudonym\SpamLogPrivacy::class, 'markedRequests');
+            $markedRequests->setAccessible(true);
+            $this->previousMarkedRequests = $markedRequests->getValue();
+            $boundApps = new \ReflectionProperty(\HappyBoard\GuestPosts\Listener\PseudonymLogs::class, 'boundApps');
+            $boundApps->setAccessible(true);
+            $this->previousBoundApps = $boundApps->getValue();
+            $this->pseudonymLogStateSaved = true;
+        }
+        if (!\XF::fs()->has('internal-data://install-lock.php'))
+        {
+            // Core error logging is inert without an installed lock, and tests
+            // here assert xf_error_log rows; the isolated store needs the marker.
+            \XF\Util\File::writeInstallLock();
+            $this->createdInstallLock = true;
         }
         $this->previousTime = \XF::$time;
         $this->previousVisitor = \XF::visitor();
@@ -246,7 +271,21 @@ abstract class RuntimeTestCase extends TestCase
             {
                 \XF::app()->container()->factory('service', $this->originalServiceFactory, false);
             }
+            if ($this->pseudonymLogStateSaved)
+            {
+                $markedRequests = new \ReflectionProperty(\HappyBoard\GuestPosts\Service\Pseudonym\SpamLogPrivacy::class, 'markedRequests');
+                $markedRequests->setAccessible(true);
+                $markedRequests->setValue(null, $this->previousMarkedRequests);
+                $boundApps = new \ReflectionProperty(\HappyBoard\GuestPosts\Listener\PseudonymLogs::class, 'boundApps');
+                $boundApps->setAccessible(true);
+                $boundApps->setValue(null, $this->previousBoundApps);
+            }
             \XF::db()->rollbackAll();
+            if ($this->createdInstallLock)
+            {
+                \XF::fs()->delete('internal-data://install-lock.php');
+                $this->createdInstallLock = false;
+            }
             foreach ($this->files as $path)
             {
                 \XF\Util\File::deleteFromAbstractedPath($path);
@@ -294,6 +333,7 @@ abstract class RuntimeTestCase extends TestCase
         $id = $this->insert('xf_user', ['username' => $name, 'email' => $name . '@example.invalid',
             'user_state' => 'valid', 'user_group_id' => 2, 'permission_combination_id' => 1, 'is_banned' => 1]);
         $this->insert('xf_user_profile', ['user_id' => $id]);
+        $this->insert('xf_user_option', ['user_id' => $id]);
         return $id;
     }
 

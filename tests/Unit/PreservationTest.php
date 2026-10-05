@@ -18,6 +18,7 @@ class PreservationTest extends TestCase
         $this->pdo = new PDO('sqlite::memory:');
         $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         foreach ([
+            'CREATE TABLE xf_addon (addon_id TEXT PRIMARY KEY, active INTEGER)',
             'CREATE TABLE xf_thread (thread_id INTEGER PRIMARY KEY, user_id INTEGER)',
             'CREATE TABLE xf_post (post_id INTEGER PRIMARY KEY, thread_id INTEGER, user_id INTEGER)',
             'CREATE TABLE xf_conversation_message (message_id INTEGER PRIMARY KEY, user_id INTEGER)',
@@ -53,11 +54,13 @@ class PreservationTest extends TestCase
                 return $statement->fetchColumn();
             }
 
-            public function fetchAllColumn(string $sql): array
+            public function fetchAllColumn(string $sql, $params = []): array
             {
                 $this->queries[] = $sql;
                 $sql = preg_replace('/\s+LOCK IN SHARE MODE\s*$/i', '', $sql);
-                return $this->pdo->query($sql)->fetchAll(PDO::FETCH_COLUMN);
+                $statement = $this->pdo->prepare($sql);
+                $statement->execute(is_array($params) ? $params : [$params]);
+                return $statement->fetchAll(PDO::FETCH_COLUMN);
             }
 
             public function fetchAll(string $sql, $params = []): array

@@ -55,12 +55,15 @@ class Preservation
         }
         if ($this->submissionCleanup)
         {
-            return $this->submissionCleanup->hasOtherAttachmentDataHold($dataId);
+            if ($this->submissionCleanup->hasOtherAttachmentDataHold($dataId))
+            {
+                return true;
+            }
         }
 
         // Check both the denormalized count and the source association, so a
         // stale count cannot make incident evidence deletable.
-        return $this->exists('
+        if (!$this->submissionCleanup && ($this->exists('
             SELECT 1 FROM xf_attachment_data
             WHERE data_id = ? AND usips_ncmec_incident_count > 0
             LIMIT 1
@@ -74,33 +77,72 @@ class Preservation
                 ON incident_user.user_id = data.user_id
             WHERE data.data_id = ? AND data.user_id > 0
             LIMIT 1
-        ', $dataId);
+        ', $dataId)))
+        {
+            return true;
+        }
+
+        return $this->hasPreservedPseudonymOwners(
+            $this->pseudonymAttachmentOwnerIdsForPreservation([$dataId])
+        );
     }
 
     public function getUnusedAttachmentDataIds(): array
     {
         // Apply preservation before the limit: held rows must not occupy the
         // entire cleanup batch and starve unrelated orphaned data.
-        return $this->db->fetchAllColumn('
-            SELECT data.data_id FROM xf_attachment_data AS data
-            WHERE data.attach_count = 0
-                AND data.usips_ncmec_incident_count = 0
-                AND NOT EXISTS (
-                    SELECT 1 FROM xf_usips_ncmec_incident_attachment_data AS incident_data
-                    WHERE incident_data.data_id = data.data_id
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM xf_usips_ncmec_incident_user AS incident_user
-                    WHERE incident_user.user_id = data.user_id AND data.user_id > 0
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM xf_usips_ncmec_incident_content AS incident_content
-                    WHERE incident_content.content_type = \'attachment_data\'
-                        AND incident_content.content_id = data.data_id
-                )
-            ORDER BY data.data_id
-            LIMIT 1000 LOCK IN SHARE MODE
-        ');
+        $identityAccess = $this->pseudonymIdentityAccess();
+        $heldUsers = $this->db->fetchAllColumn('SELECT DISTINCT user_id
+            FROM xf_usips_ncmec_incident_user WHERE user_id > 0 LOCK IN SHARE MODE');
+        $unusedDataIds = [];
+        $lastDataId = 0;
+
+        while (count($unusedDataIds) < 1000)
+        {
+            $pageSize = 1000 - count($unusedDataIds);
+            $candidateDataIds = $this->db->fetchAllColumn('
+                SELECT data.data_id FROM xf_attachment_data AS data
+                WHERE data.data_id > ?
+                    AND data.attach_count = 0
+                    AND data.usips_ncmec_incident_count = 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM xf_usips_ncmec_incident_attachment_data AS incident_data
+                        WHERE incident_data.data_id = data.data_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM xf_usips_ncmec_incident_user AS incident_user
+                        WHERE incident_user.user_id = data.user_id AND data.user_id > 0
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM xf_usips_ncmec_incident_content AS incident_content
+                        WHERE incident_content.content_type = \'attachment_data\'
+                            AND incident_content.content_id = data.data_id
+                    )
+                ORDER BY data.data_id
+                LIMIT ' . (int)$pageSize . ' LOCK IN SHARE MODE', $lastDataId);
+
+            if (!$candidateDataIds)
+            {
+                break;
+            }
+
+            $candidateDataIds = array_values(array_unique(array_map('intval', $candidateDataIds)));
+            $lastDataId = max($candidateDataIds);
+            $heldDataIds = ($identityAccess && $heldUsers)
+                ? $identityAccess->attachmentDataIdsForPreservedMembers($candidateDataIds, array_map('intval', $heldUsers))
+                : [];
+            $heldDataIds = array_fill_keys(array_map('intval', $heldDataIds), true);
+
+            foreach ($candidateDataIds as $dataId)
+            {
+                if (!isset($heldDataIds[$dataId]))
+                {
+                    $unusedDataIds[] = $dataId;
+                }
+            }
+        }
+
+        return $unusedDataIds;
     }
 
     public function isAttachmentDataAndContentPreserved(int $dataId): bool
@@ -138,6 +180,12 @@ class Preservation
                     WHERE post_id = ? LOCK IN SHARE MODE', $contentId);
                 return $post && ($this->isUserPreserved((int)$post['user_id'])
                     || $this->hasParentParticipantHold('thread', (int)$post['thread_id']));
+            }
+            if ($this->hasPreservedPseudonymOwners(
+                $this->pseudonymMemberOwnerIdsForPreservation([$contentId])
+            ))
+            {
+                return true;
             }
             // Preserve attachments to a preserved author's post, and legacy
             // thread incident associations whose evidence includes the post.
@@ -186,6 +234,10 @@ class Preservation
         }
         if ($type === 'post')
         {
+            if ($this->isPseudonymPostAuthorPreserved($id))
+            {
+                return true;
+            }
             $parentId = (int)$this->db->fetchOne('SELECT thread_id FROM xf_post WHERE post_id = ? LOCK IN SHARE MODE', $id);
             return $parentId > 0 && $this->hasParentParticipantHold('thread', $parentId);
         }
@@ -219,6 +271,12 @@ class Preservation
                 }
             }
         }
+        if ($type === 'thread' && $this->hasPreservedPseudonymOwners(
+            $this->pseudonymMemberOwnerIdsForThreadPreservation($id)
+        ))
+        {
+            return true;
+        }
         return false;
     }
 
@@ -250,7 +308,7 @@ class Preservation
         {
             return true;
         }
-        return $this->exists("SELECT 1 FROM xf_conversation_message AS message
+        if ($this->exists("SELECT 1 FROM xf_conversation_message AS message
             INNER JOIN xf_attachment AS attachment ON attachment.content_type = 'conversation_message'
                 AND attachment.content_id = message.message_id
             LEFT JOIN xf_attachment_data AS data ON data.data_id = attachment.data_id
@@ -266,7 +324,19 @@ class Preservation
                     SELECT 1 FROM xf_usips_ncmec_incident_user AS incident_user
                     WHERE incident_user.user_id = data.user_id AND data.user_id > 0
                 )
-            ) LIMIT 1", $conversationId);
+            ) LIMIT 1", $conversationId))
+        {
+            return true;
+        }
+
+        $attachmentDataIds = $this->db->fetchAllColumn('SELECT DISTINCT attachment.data_id
+            FROM xf_conversation_message AS message
+            INNER JOIN xf_attachment AS attachment
+                ON attachment.content_type = \'conversation_message\' AND attachment.content_id = message.message_id
+            WHERE message.conversation_id = ? LOCK IN SHARE MODE', $conversationId);
+        return $attachmentDataIds && $this->hasPreservedPseudonymOwners(
+            $this->pseudonymAttachmentOwnerIdsForPreservation(array_map('intval', $attachmentDataIds))
+        );
     }
 
     protected function exists(string $sql, $params): bool
@@ -312,6 +382,13 @@ class Preservation
             return true;
         }
 
+        if ($this->hasPreservedPseudonymOwners(
+            $this->pseudonymMemberOwnerIdsForThreadPreservation($threadId)
+        ))
+        {
+            return true;
+        }
+
         if ($this->exists('
             SELECT 1 FROM xf_post AS post
             INNER JOIN xf_usips_ncmec_incident_content AS incident_content
@@ -320,6 +397,18 @@ class Preservation
             WHERE post.thread_id = ?
             LIMIT 1
         ', $threadId))
+        {
+            return true;
+        }
+
+        $attachmentDataIds = $this->db->fetchAllColumn('SELECT DISTINCT attachment.data_id
+            FROM xf_post AS post
+            INNER JOIN xf_attachment AS attachment
+                ON attachment.content_type = \'post\' AND attachment.content_id = post.post_id
+            WHERE post.thread_id = ? LOCK IN SHARE MODE', $threadId);
+        if ($attachmentDataIds && $this->hasPreservedPseudonymOwners(
+            $this->pseudonymAttachmentOwnerIdsForPreservation(array_map('intval', $attachmentDataIds))
+        ))
         {
             return true;
         }
@@ -350,5 +439,53 @@ class Preservation
                         AND incident_content.content_id = attachment.data_id)
             WHERE post.thread_id = ? LIMIT 1
         ', $threadId);
+    }
+
+    /** Direct entity deletion guard for a pseudonymous post's held author. */
+    public function isPseudonymPostAuthorPreserved(int $postId): bool
+    {
+        if ($postId <= 0)
+        {
+            return false;
+        }
+
+        return $this->hasPreservedPseudonymOwners(
+            $this->pseudonymMemberOwnerIdsForPreservation([$postId])
+        );
+    }
+
+    private function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->db);
+    }
+
+    private function pseudonymMemberOwnerIdsForPreservation(array $postIds): array
+    {
+        $identityAccess = $this->pseudonymIdentityAccess();
+        return $identityAccess ? $identityAccess->memberOwnerIdsForPreservation($postIds) : [];
+    }
+
+    private function pseudonymMemberOwnerIdsForThreadPreservation(int $threadId): array
+    {
+        $identityAccess = $this->pseudonymIdentityAccess();
+        return $identityAccess ? $identityAccess->memberOwnerIdsForThreadPreservation($threadId) : [];
+    }
+
+    private function pseudonymAttachmentOwnerIdsForPreservation(array $dataIds): array
+    {
+        $identityAccess = $this->pseudonymIdentityAccess();
+        return $identityAccess ? $identityAccess->attachmentOwnerIdsForPreservation($dataIds) : [];
+    }
+
+    private function hasPreservedPseudonymOwners(array $userIds): bool
+    {
+        foreach ($userIds as $userId)
+        {
+            if ($this->isUserPreserved((int)$userId))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

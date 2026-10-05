@@ -3,6 +3,7 @@
 namespace USIPS\NCMEC\Job;
 
 use XF\Job\AbstractJob;
+use XF\Job\JobResult;
 
 class AssociateContent extends AbstractJob
 {
@@ -35,8 +36,10 @@ class AssociateContent extends AbstractJob
         try {
             $creator->associateContentCascade($contentItems);
         } catch (\Exception $e) {
-            // Log the error but don't fail the job
-            \XF::logError('NCMEC AssociateContent job failed: ' . $e->getMessage());
+            // A partially recorded batch must surface as a failed job, never a
+            // silent completion; the failed-job record keeps the data for retry.
+            \XF::logException($e, false, 'NCMEC AssociateContent job failed: ');
+            return JobResult::newFailed($this->jobId, $this->data, $e);
         }
 
         return $this->complete();

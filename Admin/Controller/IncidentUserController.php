@@ -213,6 +213,7 @@ class IncidentUserController extends AbstractController
         $postedAttachmentIds = array_values(array_unique($postedAttachmentIds));
 
         $attachmentsByDataId = [];
+        $uploaderIdsByDataId = [];
 
         if ($postedAttachmentIds)
         {
@@ -221,15 +222,36 @@ class IncidentUserController extends AbstractController
                 ->with(['Data', 'Data.User'])
                 ->fetch();
 
+            $selectedDataIds = [];
+            foreach ($attachments as $attachment)
+            {
+                if ($attachment->Data)
+                {
+                    $selectedDataIds[] = (int) $attachment->Data->data_id;
+                }
+            }
+            $identityAccess = $this->pseudonymIdentityAccess();
+            $uploaderIdsByDataId = $identityAccess
+                ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($selectedDataIds)
+                : [];
+
             foreach ($attachments as $attachment)
             {
                 $data = $attachment->Data;
-                if (!$data || $data->user_id !== $user->user_id)
+                if (!$data)
+                {
+                    continue;
+                }
+                $dataId = (int) $data->data_id;
+                $uploaderId = array_key_exists($dataId, $uploaderIdsByDataId)
+                    ? (int) $uploaderIdsByDataId[$dataId]
+                    : (int) $data->user_id;
+                if ($uploaderId !== (int) $user->user_id)
                 {
                     continue;
                 }
 
-                $attachmentsByDataId[(int) $attachment->data_id] = $attachment;
+                $attachmentsByDataId[$dataId] = $attachment;
             }
         }
 
@@ -267,8 +289,12 @@ class IncidentUserController extends AbstractController
             $attachmentManager->addAttachmentToIncident(
                 $incident->incident_id,
                 $dataId,
-                $data->user_id,
-                $data->User ? $data->User->username : $user->username
+                array_key_exists((int) $dataId, $uploaderIdsByDataId)
+                    ? (int) $uploaderIdsByDataId[(int) $dataId]
+                    : (int) $data->user_id,
+                $data->User && (int) $data->User->user_id === (int) $user->user_id
+                    ? $data->User->username
+                    : $user->username
             );
 
             $attachmentsToAdd[] = $attachment;
@@ -319,15 +345,50 @@ class IncidentUserController extends AbstractController
     {
         /** @var \XF\Finder\AttachmentFinder $finder */
         $finder = $this->finder('XF:Attachment');
-        
+
         $attachments = $finder
             ->with(['Data', 'Data.User'])
             ->where('Data.user_id', $userId)
             ->order('Data.upload_date', 'DESC')
             ->limit($limit)
             ->fetch();
-        
-        return $attachments->toArray();
+
+        $attachmentsById = [];
+        foreach ($attachments as $attachment)
+        {
+            $attachmentsById[(int) $attachment->attachment_id] = $attachment;
+        }
+
+        $identityAccess = $this->pseudonymIdentityAccess();
+        if ($identityAccess)
+        {
+            $dataIds = $identityAccess->attachmentDataIdsForMemberIncidentSelection($userId, $limit);
+            if ($dataIds)
+            {
+                $mappedAttachments = $this->finder('XF:Attachment')
+                    ->where('data_id', $dataIds)
+                    ->with(['Data', 'Data.User'])
+                    ->fetch();
+                foreach ($mappedAttachments as $attachment)
+                {
+                    $attachmentsById[(int) $attachment->attachment_id] = $attachment;
+                }
+            }
+        }
+
+        $attachments = array_values($attachmentsById);
+        usort($attachments, static function ($a, $b): int
+        {
+            $aDate = (int) ($a->Data->upload_date ?? $a->attach_date);
+            $bDate = (int) ($b->Data->upload_date ?? $b->attach_date);
+            return ($bDate <=> $aDate) ?: ((int) $b->attachment_id <=> (int) $a->attachment_id);
+        });
+
+        return array_slice($attachments, 0, $limit);
+    }
+
+    protected function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->app->db());
     }
 }
-

@@ -136,6 +136,52 @@ abstract class AbstractFlagger extends AbstractService
         return $this->extractContentOwner($this->content);
     }
 
+    /**
+     * Resolve the real member behind pseudonymous post content through the
+     * IdentityAccess choke point. Returns null when the post has no pseudonym
+     * mapping or the mapping is guest-authored (flagging then behaves exactly
+     * as it does for any guest content). A mapping that names a member whose
+     * account is gone fails closed with an error: the flag cascade needs a
+     * concrete owner and must never degrade to the pseudonym.
+     */
+    protected function pseudonymOwnerForFlag(Post $post, bool $errorOnUnavailableMappedOwner): ?User
+    {
+        $postId = (int) $post->post_id;
+        if ($postId < 1 || (int) $post->user_id !== 0)
+        {
+            return null;
+        }
+
+        $identityAccess = \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->db());
+        if (!$identityAccess)
+        {
+            return null;
+        }
+
+        $owners = $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation([$postId]);
+        if (!array_key_exists($postId, $owners))
+        {
+            return null;
+        }
+
+        $ownerId = (int) $owners[$postId];
+        if ($ownerId < 1)
+        {
+            return null;
+        }
+
+        $owner = $this->em()->find('XF:User', $ownerId);
+        if (!$owner && $errorOnUnavailableMappedOwner)
+        {
+            throw new \RuntimeException(
+                'Cannot flag pseudonymous content: the mapped owner member #' . $ownerId
+                . ' no longer exists. Associate it through the incident page instead.'
+            );
+        }
+
+        return $owner;
+    }
+
     protected function buildContentItem(Entity $entity, User $owner): array
     {
         // If entity is a Thread, we should associate the first post instead
@@ -276,7 +322,7 @@ abstract class AbstractFlagger extends AbstractService
         return $items;
     }
 
-    protected function extractContentOwner(Entity $entity): ?User
+    protected function extractContentOwner(Entity $entity, bool $errorOnUnavailableMappedOwner = true): ?User
     {
         if ($entity instanceof User)
         {
@@ -286,6 +332,15 @@ abstract class AbstractFlagger extends AbstractService
         if (isset($entity->User) && $entity->User instanceof User)
         {
             return $entity->User;
+        }
+
+        if ($entity instanceof Post)
+        {
+            $pseudonymOwner = $this->pseudonymOwnerForFlag($entity, $errorOnUnavailableMappedOwner);
+            if ($pseudonymOwner)
+            {
+                return $pseudonymOwner;
+            }
         }
 
         if ($entity->isValidColumn('user_id'))

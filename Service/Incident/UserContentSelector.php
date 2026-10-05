@@ -116,12 +116,22 @@ class UserContentSelector extends AbstractService
             ->fetch();
 
         $filtered = [];
+        $identityAccess = $this->pseudonymIdentityAccess();
         foreach ($attachments as $attachment)
         {
             $data = $attachment->Data;
             if ($data && $data->user_id && $data->user_id !== $this->user->user_id)
             {
                 continue;
+            }
+
+            if ($data && !$data->user_id && $identityAccess)
+            {
+                $ownerIds = $identityAccess->attachmentOwnerIdsForPreservation([(int) $data->data_id]);
+                if ($ownerIds && !in_array((int) $this->user->user_id, $ownerIds, true))
+                {
+                    continue;
+                }
             }
 
             $filtered[] = $attachment;
@@ -319,5 +329,10 @@ class UserContentSelector extends AbstractService
         }
 
         return 0;
+    }
+
+    protected function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->app->db());
     }
 }

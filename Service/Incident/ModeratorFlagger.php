@@ -33,7 +33,9 @@ class ModeratorFlagger extends AbstractFlagger
                 continue;
             }
 
-            $owner = $this->extractContentOwner($content);
+            // Unrelated queue content with a tombstoned pseudonym owner is
+            // skipped, never allowed to abort the primary flag association.
+            $owner = $this->extractContentOwner($content, false);
             if (!$owner || $owner->user_id !== $user->user_id)
             {
                 continue;

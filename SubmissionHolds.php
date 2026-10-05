@@ -41,6 +41,17 @@ class SubmissionHolds
             {
                 return 'litigation_user';
             }
+            if ($configuration['users'])
+            {
+                $identityAccess = $this->pseudonymIdentityAccess();
+                $pseudonymOwners = $identityAccess
+                    ? $identityAccess->attachmentOwnerIdsForPreservation([$dataId])
+                    : [];
+                if (array_intersect($configuration['users'], $pseudonymOwners))
+                {
+                    return 'litigation_user';
+                }
+            }
             if ($this->report('attachment_data', $dataId))
             {
                 return 'report';
@@ -165,12 +176,48 @@ class SubmissionHolds
             return 'litigation_thread';
         }
         $users = $configuration['users'];
-        if ($users && ($this->exists('SELECT 1 FROM xf_thread WHERE thread_id = ? AND user_id IN ('
-                . $this->placeholders($users) . ') LIMIT 1', array_merge([$id], $users))
-            || $this->exists('SELECT 1 FROM xf_post WHERE thread_id = ? AND user_id IN ('
-                . $this->placeholders($users) . ') LIMIT 1', array_merge([$id], $users))))
+        if ($users)
         {
-            return 'litigation_user';
+            if ($this->exists('SELECT 1 FROM xf_thread WHERE thread_id = ? AND user_id IN ('
+                    . $this->placeholders($users) . ') LIMIT 1', array_merge([$id], $users))
+                || $this->exists('SELECT 1 FROM xf_post WHERE thread_id = ? AND user_id IN ('
+                    . $this->placeholders($users) . ') LIMIT 1', array_merge([$id], $users)))
+            {
+                return 'litigation_user';
+            }
+
+            if ($this->exists('SELECT 1 FROM xf_post AS post
+                INNER JOIN xf_attachment AS attachment
+                    ON attachment.content_type = \'post\' AND attachment.content_id = post.post_id
+                INNER JOIN xf_attachment_data AS data ON data.data_id = attachment.data_id
+                WHERE post.thread_id = ? AND data.user_id IN (' . $this->placeholders($users) . ') LIMIT 1',
+                array_merge([$id], $users)))
+            {
+                return 'litigation_user';
+            }
+
+            $identityAccess = $this->pseudonymIdentityAccess();
+            $pseudonymOwners = $identityAccess
+                ? $identityAccess->memberOwnerIdsForThreadPreservation($id)
+                : [];
+            if (array_intersect($users, $pseudonymOwners))
+            {
+                return 'litigation_user';
+            }
+
+            if ($identityAccess)
+            {
+                $dataIds = $this->db->fetchAllColumn('SELECT DISTINCT attachment.data_id
+                    FROM xf_post AS post
+                    INNER JOIN xf_attachment AS attachment
+                        ON attachment.content_type = \'post\' AND attachment.content_id = post.post_id
+                    WHERE post.thread_id = ? LOCK IN SHARE MODE', $id);
+                if ($dataIds && array_intersect($users,
+                    $identityAccess->attachmentOwnerIdsForPreservation(array_map('intval', $dataIds))))
+                {
+                    return 'litigation_user';
+                }
+            }
         }
         if ($this->report('thread', $id)
             || $this->exists("SELECT 1 FROM xf_report AS report
@@ -205,6 +252,33 @@ class SubmissionHolds
                 . $this->placeholders($users) . ') LIMIT 1', array_merge([$id], $users))))
         {
             return 'litigation_user';
+        }
+        if ($users)
+        {
+            if ($this->exists('SELECT 1 FROM xf_conversation_message AS message
+                INNER JOIN xf_attachment AS attachment
+                    ON attachment.content_type = \'conversation_message\' AND attachment.content_id = message.message_id
+                INNER JOIN xf_attachment_data AS data ON data.data_id = attachment.data_id
+                WHERE message.conversation_id = ? AND data.user_id IN (' . $this->placeholders($users) . ') LIMIT 1',
+                array_merge([$id], $users)))
+            {
+                return 'litigation_user';
+            }
+
+            $identityAccess = $this->pseudonymIdentityAccess();
+            if ($identityAccess)
+            {
+                $dataIds = $this->db->fetchAllColumn('SELECT DISTINCT attachment.data_id
+                    FROM xf_conversation_message AS message
+                    INNER JOIN xf_attachment AS attachment
+                        ON attachment.content_type = \'conversation_message\' AND attachment.content_id = message.message_id
+                    WHERE message.conversation_id = ? LOCK IN SHARE MODE', $id);
+                if ($dataIds && array_intersect($users,
+                    $identityAccess->attachmentOwnerIdsForPreservation(array_map('intval', $dataIds))))
+                {
+                    return 'litigation_user';
+                }
+            }
         }
         if ($this->report('conversation', $id)
             || $this->exists("SELECT 1 FROM xf_report AS report
@@ -316,6 +390,11 @@ class SubmissionHolds
     protected function placeholders(array $values): string
     {
         return implode(', ', array_fill(0, count($values), '?'));
+    }
+
+    protected function pseudonymIdentityAccess()
+    {
+        return \USIPS\NCMEC\Util\PseudonymIdentity::identityAccess($this->db);
     }
 
     protected function exists(string $sql, $params): bool
