@@ -2,8 +2,8 @@
     "legacy_addon_id": "",
     "title": "Anti-Child Abuse Tools by the USIPS",
     "description": "",
-    "version_id": 1030500,
-    "version_string": "1.3.5",
+    "version_id": 1030600,
+    "version_string": "1.3.6",
     "dev": "",
     "dev_url": "",
     "faq_url": "",
@@ -11,8 +11,8 @@
     "extra_urls": [],
     "require": {
         "HappyBoard/GuestPosts": [
-            9,
-            "HappyBoard GuestPosts 1.4.0+"
+            11,
+            "HappyBoard GuestPosts 1.4.2+"
         ]
     },
     "icon": ""

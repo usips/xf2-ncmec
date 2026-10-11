@@ -52,13 +52,21 @@ class ApprovalQueue extends XFCP_ApprovalQueue
      */
     protected function hasPseudonymMemberOwner(Entity $content): bool
     {
-        if (!$content instanceof \XF\Entity\Post)
+        $post = null;
+        if ($content instanceof \XF\Entity\Post)
         {
-            return false;
+            $post = $content;
+        }
+        elseif ($content instanceof \XF\Entity\Thread && $content->first_post_id)
+        {
+            $post = $content->FirstPost;
+            if (!$post instanceof \XF\Entity\Post)
+            {
+                $post = $this->em()->find('XF:Post', $content->first_post_id);
+            }
         }
 
-        $postId = (int) $content->post_id;
-        if ($postId < 1 || (int) $content->user_id !== 0)
+        if (!$post instanceof \XF\Entity\Post || (int) $post->post_id < 1 || (int) $post->user_id !== 0)
         {
             return false;
         }
@@ -69,6 +77,7 @@ class ApprovalQueue extends XFCP_ApprovalQueue
             return false;
         }
 
+        $postId = (int) $post->post_id;
         $owners = $identityAccess->memberOwnerIdsByPostIdForIncidentAssociation([$postId]);
         return (int) ($owners[$postId] ?? 0) > 0;
     }

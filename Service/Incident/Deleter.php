@@ -3,6 +3,7 @@
 namespace USIPS\NCMEC\Service\Incident;
 
 use USIPS\NCMEC\Entity\Incident;
+use USIPS\NCMEC\RecoveryDisposition;
 use XF\PrintableException;
 use XF\Service\AbstractService;
 
@@ -29,15 +30,17 @@ class Deleter extends AbstractService
 
     public function delete()
     {
-        $this->db()->beginTransaction();
-
-        try
+        return RecoveryDisposition::withTransaction($this->db(), function ()
         {
             // Prevent deletion when the incident is tied to a FINALIZED report/case
             if ($this->incident->isFinalized())
             {
                 throw new PrintableException(\XF::phrase('usips_ncmec_incident_finalized_cannot_delete'));
             }
+
+            // This service removes raw association rows before deleting the
+            // incident entity, so acquire the durable case-row guard first.
+            RecoveryDisposition::assertIncidentAssociationOpen($this->app, (int)$this->incident->incident_id);
 
             // Get user IDs before deleting associations
             $userIds = $this->db()->fetchAllColumn('
@@ -71,14 +74,7 @@ class Deleter extends AbstractService
 
             // Finally delete the incident itself
             $this->incident->delete();
-
-            $this->db()->commit();
-        }
-        catch (\Exception $e)
-        {
-            $this->db()->rollback();
-            throw $e;
-        }
+        });
     }
 
     protected function deleteIncidentAttachmentData()

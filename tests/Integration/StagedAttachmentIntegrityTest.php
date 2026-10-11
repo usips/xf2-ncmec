@@ -2,29 +2,43 @@
 
 namespace USIPS\NCMEC\Tests\Integration;
 
-use League\Flysystem\Adapter\Local;
+use League\Flysystem\Adapter\AbstractAdapter;
+use League\Flysystem\AdapterInterface;
+use League\Flysystem\Config;
 use League\Flysystem\Filesystem;
+use USIPS\NCMEC\Entity\ReportFile;
 
 /** Real stored fixture bytes, with faults confined to the adapter's read stream. */
-final class IntegrityFaultingLocalAdapter extends Local
+final class IntegrityFaultingAdapter extends AbstractAdapter
 {
     public int $readCalls = 0;
     public $lastStream;
     private string $faultPath;
     private string $fault;
+    private AdapterInterface $inner;
 
-    public function __construct(string $root, string $faultPath, string $fault)
+    public function __construct(AdapterInterface $inner, string $faultPath, string $fault)
     {
-        parent::__construct($root);
+        $this->inner = $inner;
         $this->faultPath = $faultPath;
         $this->fault = $fault;
+    }
+
+    public function has($path)
+    {
+        return $this->inner->has($path);
+    }
+
+    public function read($path)
+    {
+        return $this->inner->read($path);
     }
 
     public function readStream($path)
     {
         if ($path !== $this->faultPath)
         {
-            return parent::readStream($path);
+            return $this->inner->readStream($path);
         }
         $this->readCalls++;
         if ($this->fault === 'throw')
@@ -36,7 +50,11 @@ final class IntegrityFaultingLocalAdapter extends Local
             return false;
         }
 
-        $original = parent::readStream($path);
+        $original = $this->inner->readStream($path);
+        if (!$original || !isset($original['stream']) || !is_resource($original['stream']))
+        {
+            return $original;
+        }
         $bytes = stream_get_contents($original['stream']);
         fclose($original['stream']);
         if ($this->fault === 'read-error')
@@ -62,7 +80,88 @@ final class IntegrityFaultingLocalAdapter extends Local
             rewind($stream);
         }
         $this->lastStream = $stream;
-        return ['type' => 'file', 'path' => $path, 'stream' => $stream];
+        $original['stream'] = $stream;
+        return $original;
+    }
+
+    public function listContents($directory = '', $recursive = false)
+    {
+        return $this->inner->listContents($directory, $recursive);
+    }
+
+    public function getMetadata($path)
+    {
+        return $this->inner->getMetadata($path);
+    }
+
+    public function getSize($path)
+    {
+        return $this->inner->getSize($path);
+    }
+
+    public function getMimetype($path)
+    {
+        return $this->inner->getMimetype($path);
+    }
+
+    public function getTimestamp($path)
+    {
+        return $this->inner->getTimestamp($path);
+    }
+
+    public function getVisibility($path)
+    {
+        return $this->inner->getVisibility($path);
+    }
+
+    public function write($path, $contents, Config $config)
+    {
+        return $this->inner->write($path, $contents, $config);
+    }
+
+    public function writeStream($path, $resource, Config $config)
+    {
+        return $this->inner->writeStream($path, $resource, $config);
+    }
+
+    public function update($path, $contents, Config $config)
+    {
+        return $this->inner->update($path, $contents, $config);
+    }
+
+    public function updateStream($path, $resource, Config $config)
+    {
+        return $this->inner->updateStream($path, $resource, $config);
+    }
+
+    public function rename($path, $newpath)
+    {
+        return $this->inner->rename($path, $newpath);
+    }
+
+    public function copy($path, $newpath)
+    {
+        return $this->inner->copy($path, $newpath);
+    }
+
+    public function delete($path)
+    {
+        return $this->inner->delete($path);
+    }
+
+    public function deleteDir($dirname)
+    {
+        return $this->inner->deleteDir($dirname);
+    }
+
+    public function createDir($dirname, Config $config)
+    {
+        return $this->inner->createDir($dirname, $config);
+    }
+
+    public function setVisibility($path, $visibility)
+    {
+        return $this->inner->setVisibility($path, $visibility);
     }
 }
 
@@ -124,6 +223,141 @@ final class IntegrityWriteFaultSubmitter extends RuntimeSubmitter
             $chunk = substr($chunk, 0, 3);
         }
         return parent::writeAttachmentStageChunk($destination, $chunk);
+    }
+}
+
+/** Inject failures from the real ReportFile::save() pre-save path. */
+final class IntegrityFailingReportFile extends ReportFile
+{
+    public string $failureKind = '';
+    public int $failureCount = 0;
+    public array $stagePathsAtSnapshotSave = [];
+    public array $stageFilesAtSnapshotSave = [];
+
+    protected function _preSave()
+    {
+        parent::_preSave();
+        if ($this->failureKind === '')
+        {
+            return;
+        }
+
+        foreach ($this->stagePathsAtSnapshotSave as $path)
+        {
+            $this->stageFilesAtSnapshotSave[$path] = is_file($path) && @filesize($path) > 0;
+        }
+        $this->failureCount++;
+
+        if ($this->failureKind === 'error')
+        {
+            throw new \Error('Injected ReportFile metadata Error.');
+        }
+        throw new \RuntimeException('Injected ReportFile metadata save failure.');
+    }
+}
+
+/** Per-instance integration faulting for post-stage save and later prepare failures. */
+final class IntegrityMetadataFaultSubmitter extends RuntimeSubmitter
+{
+    public ?int $failureDataId = null;
+    public string $failureKind = '';
+    public ?int $prepareFailureDataId = null;
+    public array $stagedPathsByDataId = [];
+    public array $stageFilesAtPrepareFailure = [];
+    /** @var array<int, IntegrityFailingReportFile> */
+    private array $failureReportFilesByDataId = [];
+
+    public function failAtSnapshotSave(int $dataId, string $failureKind): void
+    {
+        $this->failureDataId = $dataId;
+        $this->failureKind = $failureKind;
+        $this->prepareFailureDataId = null;
+        $this->stagedPathsByDataId = [];
+        $this->stageFilesAtPrepareFailure = [];
+        $this->failureReportFilesByDataId = [];
+    }
+
+    public function failAtPrepare(int $dataId): void
+    {
+        $this->failureDataId = null;
+        $this->failureKind = '';
+        $this->prepareFailureDataId = $dataId;
+        $this->stagedPathsByDataId = [];
+        $this->stageFilesAtPrepareFailure = [];
+        $this->failureReportFilesByDataId = [];
+    }
+
+    public function failureReportFile(int $dataId): ?IntegrityFailingReportFile
+    {
+        return $this->failureReportFilesByDataId[$dataId] ?? null;
+    }
+
+    protected function prepareReportFileForAttachment(\XF\Entity\AttachmentData $attachmentData): ReportFile
+    {
+        $dataId = (int)$attachmentData->data_id;
+        if ($dataId === $this->prepareFailureDataId)
+        {
+            foreach ($this->stagedPathsByDataId as $path)
+            {
+                $this->stageFilesAtPrepareFailure[$path] = is_file($path) && @filesize($path) > 0;
+            }
+            throw new \RuntimeException('Injected later ReportFile prepare failure.');
+        }
+
+        $reportFile = parent::prepareReportFileForAttachment($attachmentData);
+        if ($dataId !== $this->failureDataId)
+        {
+            return $reportFile;
+        }
+
+        $failingReportFile = $this->makeFailingReportFile($reportFile);
+        $failingReportFile->failureKind = $this->failureKind;
+        $this->failureReportFilesByDataId[$dataId] = $failingReportFile;
+        return $failingReportFile;
+    }
+
+    private function makeFailingReportFile(ReportFile $reportFile): IntegrityFailingReportFile
+    {
+        $extension = \XF::extension();
+        $extensionMap = new \ReflectionProperty($extension, 'extensionMap');
+        $extensionMap->setAccessible(true);
+        $inverseExtensionMap = new \ReflectionProperty($extension, 'inverseExtensionMap');
+        $inverseExtensionMap->setAccessible(true);
+        $previousExtensionMap = $extensionMap->getValue($extension);
+        $previousInverseExtensionMap = $inverseExtensionMap->getValue($extension);
+
+        try
+        {
+            // Entity's constructor resolves rootClass and requires the test-only
+            // subclass to have an extension-map entry, even though it adds no
+            // class extension. Restore both maps immediately after construction.
+            $extension->extendClass(IntegrityFailingReportFile::class);
+            return new IntegrityFailingReportFile(
+                $this->em(),
+                $this->em()->getEntityStructure('USIPS\\NCMEC:ReportFile'),
+                $reportFile->toArray(false)
+            );
+        }
+        finally
+        {
+            $extensionMap->setValue($extension, $previousExtensionMap);
+            $inverseExtensionMap->setValue($extension, $previousInverseExtensionMap);
+        }
+    }
+
+    protected function stageAttachmentToTemp(\XF\Entity\AttachmentData $attachmentData): ?string
+    {
+        $path = parent::stageAttachmentToTemp($attachmentData);
+        if ($path !== null)
+        {
+            $dataId = (int)$attachmentData->data_id;
+            $this->stagedPathsByDataId[$dataId] = $path;
+            if (isset($this->failureReportFilesByDataId[$dataId]))
+            {
+                $this->failureReportFilesByDataId[$dataId]->stagePathsAtSnapshotSave = array_values($this->stagedPathsByDataId);
+            }
+        }
+        return $path;
     }
 }
 
@@ -189,6 +423,114 @@ final class StagedAttachmentIntegrityTest extends RuntimeTestCase
         $this->assertStagesRemovedSince($before);
     }
 
+    public function testSnapshotSaveThrowablesRemoveCurrentAndEarlierStagesAcrossSameProcessRetries(): void
+    {
+        $fixture = $this->caseFixture();
+        $dataIds = [$this->evidence($fixture), $this->evidence($fixture)];
+        $paths = array_map(fn($dataId) => $this->evidencePath($dataId), $dataIds);
+        $submitter = new IntegrityMetadataFaultSubmitter(\XF::app(),
+            \XF::em()->find('USIPS\\NCMEC:CaseFile', $fixture['case_id']),
+            \XF::em()->find('XF:User', $fixture['user_id']));
+        $submitter->ensureReportOpened();
+        $openedReportCalls = $this->client->submitCalls;
+
+        foreach ([
+            [$dataIds[0], 'exception', 1],
+            [$dataIds[1], 'exception', 2],
+            [$dataIds[0], 'error', 1],
+            [$dataIds[1], 'error', 2],
+        ] as [$failureDataId, $failureKind, $stagesBeforeFailure])
+        {
+            $submitter->failAtSnapshotSave($failureDataId, $failureKind);
+            $before = $this->registeredTempFiles();
+            $thrown = null;
+            try
+            {
+                $submitter->processAttachmentsBatch(array_map(
+                    static fn($dataId) => \XF::em()->find('XF:AttachmentData', $dataId),
+                    $dataIds
+                ), 1);
+            }
+            catch (\Throwable $e)
+            {
+                $thrown = $e;
+            }
+
+            $expectedFailureClass = $failureKind === 'error' ? \Error::class : \RuntimeException::class;
+            self::assertInstanceOf($expectedFailureClass, $thrown);
+            self::assertSame($expectedFailureClass, get_class($thrown));
+            self::assertSame($failureKind === 'error'
+                ? 'Injected ReportFile metadata Error.'
+                : 'Injected ReportFile metadata save failure.', $thrown->getMessage());
+            $failingReportFile = $submitter->failureReportFile($failureDataId);
+            self::assertInstanceOf(IntegrityFailingReportFile::class, $failingReportFile);
+            self::assertSame(1, $failingReportFile->failureCount);
+            self::assertCount($stagesBeforeFailure, $failingReportFile->stageFilesAtSnapshotSave);
+            self::assertNotContains(false, $failingReportFile->stageFilesAtSnapshotSave,
+                'Every current and earlier stage must still exist when ReportFile::save() fails.');
+
+            $newStages = array_values(array_diff($this->registeredTempFiles(), $before));
+            self::assertCount($stagesBeforeFailure, $newStages);
+            $savedStagePaths = array_values($failingReportFile->stagePathsAtSnapshotSave);
+            sort($savedStagePaths, SORT_STRING);
+            sort($newStages, SORT_STRING);
+            self::assertSame($savedStagePaths, $newStages);
+            $this->assertStagesRemovedSince($before);
+
+            foreach ($dataIds as $index => $dataId)
+            {
+                $this->assertEvidenceRetained($fixture, $dataId, $paths[$index]);
+                $this->assertNoNcmecReceipt($dataId);
+            }
+            self::assertSame($openedReportCalls, $this->client->submitCalls);
+            self::assertSame(0, $this->client->uploadCalls);
+            self::assertSame(0, $this->client->detailCalls);
+            self::assertSame(0, $this->client->finishCalls);
+        }
+    }
+
+    public function testLaterPrepareThrowableRemovesEarlierStageImmediately(): void
+    {
+        $fixture = $this->caseFixture();
+        $dataIds = [$this->evidence($fixture), $this->evidence($fixture)];
+        $paths = array_map(fn($dataId) => $this->evidencePath($dataId), $dataIds);
+        $submitter = new IntegrityMetadataFaultSubmitter(\XF::app(),
+            \XF::em()->find('USIPS\\NCMEC:CaseFile', $fixture['case_id']),
+            \XF::em()->find('XF:User', $fixture['user_id']));
+        $submitter->ensureReportOpened();
+        $openedReportCalls = $this->client->submitCalls;
+        $submitter->failAtPrepare($dataIds[1]);
+        $before = $this->registeredTempFiles();
+
+        $thrown = null;
+        try
+        {
+            $submitter->processAttachmentsBatch([
+                \XF::em()->find('XF:AttachmentData', $dataIds[0]),
+                \XF::em()->find('XF:AttachmentData', $dataIds[1]),
+            ], 1);
+        }
+        catch (\Throwable $e)
+        {
+            $thrown = $e;
+        }
+
+        self::assertInstanceOf(\RuntimeException::class, $thrown);
+        self::assertSame('Injected later ReportFile prepare failure.', $thrown->getMessage());
+        self::assertCount(1, $submitter->stageFilesAtPrepareFailure);
+        self::assertNotContains(false, $submitter->stageFilesAtPrepareFailure);
+        $this->assertStagesRemovedSince($before);
+        foreach ($dataIds as $index => $dataId)
+        {
+            $this->assertEvidenceRetained($fixture, $dataId, $paths[$index]);
+            $this->assertNoNcmecReceipt($dataId);
+        }
+        self::assertSame($openedReportCalls, $this->client->submitCalls);
+        self::assertSame(0, $this->client->uploadCalls);
+        self::assertSame(0, $this->client->detailCalls);
+        self::assertSame(0, $this->client->finishCalls);
+    }
+
     public function testRecordedSizeMismatchKeepsTheOriginal(): void
     {
         $this->assertMetadataMismatchRejected(['file_size' => 25]);
@@ -204,18 +546,24 @@ final class StagedAttachmentIntegrityTest extends RuntimeTestCase
         $fixture = $this->caseFixture();
         $dataId = $this->evidence($fixture);
         $abstractedPath = $this->evidencePath($dataId);
-        $adapter = \XF::app()->fs()->getFilesystem('internal-data')->getAdapter();
-        self::assertInstanceOf(Local::class, $adapter);
-        $plainPath = $adapter->applyPathPrefix(substr($abstractedPath, strlen('internal-data://')));
+        $plainPath = \XF\Util\File::getTempFile();
+        self::assertNotFalse(file_put_contents($plainPath, 'NCMEC runtime fixture bytes'));
         \XF::db()->update('xf_attachment_data', ['file_path' => $plainPath, 'file_size' => 25], 'data_id = ?', $dataId);
         $submitter = $this->submitter($fixture);
         $submitter->ensureReportOpened();
         $before = $this->registeredTempFiles();
 
-        $results = $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
+        try
+        {
+            $results = $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
 
-        $this->assertRejectedWithoutReceipt($fixture, $dataId, $abstractedPath, $results);
-        $this->assertStagesRemovedSince($before);
+            $this->assertRejectedWithoutReceipt($fixture, $dataId, $abstractedPath, $results);
+            $this->assertStagesRemovedSince($before);
+        }
+        finally
+        {
+            @unlink($plainPath);
+        }
     }
 
     private function assertStorageFaultRejected(string $fault): void
@@ -228,11 +576,11 @@ final class StagedAttachmentIntegrityTest extends RuntimeTestCase
         $fs = \XF::app()->fs();
         $original = $fs->getFilesystem('internal-data');
         $originalAdapter = $original->getAdapter();
-        self::assertInstanceOf(Local::class, $originalAdapter);
-        $adapter = new IntegrityFaultingLocalAdapter($originalAdapter->getPathPrefix(),
+        self::assertInstanceOf(AdapterInterface::class, $originalAdapter);
+        $adapter = new IntegrityFaultingAdapter($originalAdapter,
             substr($path, strlen('internal-data://')), $fault);
         $before = $this->registeredTempFiles();
-        $fs->mountFilesystem('internal-data', new Filesystem($adapter));
+        $fs->mountFilesystem('internal-data', new Filesystem($adapter, $original->getConfig()));
         try
         {
             $results = $submitter->processAttachmentsBatch([\XF::em()->find('XF:AttachmentData', $dataId)], 1);
@@ -317,6 +665,17 @@ final class StagedAttachmentIntegrityTest extends RuntimeTestCase
         {
             self::assertFalse(str_starts_with($path, '/tmp/'), 'Staging must use the disk-backed test directory.');
             self::assertFileDoesNotExist($path, 'A rejected or already uploaded stage must be removed immediately.');
+        }
+    }
+
+    private function assertNoNcmecReceipt(int $dataId): void
+    {
+        $receipt = \XF::db()->fetchRow('SELECT ncmec_file_id, file_details_submitted
+            FROM xf_usips_ncmec_report_file WHERE data_id = ?', $dataId);
+        if ($receipt)
+        {
+            self::assertEmpty($receipt['ncmec_file_id']);
+            self::assertSame(0, (int)$receipt['file_details_submitted']);
         }
     }
 }

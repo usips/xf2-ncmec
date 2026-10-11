@@ -2,6 +2,7 @@
 
 namespace USIPS\NCMEC\Service\Incident;
 
+use USIPS\NCMEC\Exception\FlaggedTombstonedOwner;
 use USIPS\NCMEC\Entity\Incident;
 use USIPS\NCMEC\Util\TimeLimit;
 use XF\Entity\Post;
@@ -91,7 +92,7 @@ abstract class AbstractFlagger extends AbstractService
 
         $incident->fastUpdate('last_update_date', \XF::$time);
 
-        $this->queueAssociationJobs($incident->incident_id, $contentUser->user_id, $contentItems);
+        $this->queueAssociationJobs($incident->incident_id, $contentItems);
 
         $this->closeReportsForContent($contentItems, $incident);
 
@@ -102,14 +103,9 @@ abstract class AbstractFlagger extends AbstractService
             // The content is flagged (locked decision): the incident holds the
             // evidence rows under a placeholder owner. Fail loudly afterwards —
             // never report a clean success for an owner that cannot be linked.
-            \XF::logError(
-                'NCMEC CSAM flag: the pseudonym owner account no longer exists; incident #'
-                . $incident->incident_id . ' was recorded with a placeholder owner and requires manual review.'
-            );
-            throw new \RuntimeException(
-                'The pseudonym owner account no longer exists. Incident #' . $incident->incident_id
-                . ' was created with a placeholder owner and must be reviewed manually.'
-            );
+            $failure = new FlaggedTombstonedOwner((int) $incident->incident_id);
+            \XF::logException($failure, false);
+            throw $failure;
         }
 
         return $incident;
@@ -207,11 +203,25 @@ abstract class AbstractFlagger extends AbstractService
 
     protected function findExistingIncident(int $moderatorId): ?Incident
     {
-        return $this->finder('USIPS\NCMEC:Incident')
+        // Incidents only get finalized_on on successful submission; while their case is
+        // finalizing or halted, association is refused, so start a fresh incident instead.
+        $incidents = $this->finder('USIPS\NCMEC:Incident')
+            ->with('Case')
             ->where('user_id', $moderatorId)
             ->where('finalized_on', null)
             ->order('last_update_date', 'DESC')
-            ->fetchOne();
+            ->fetch(20);
+
+        foreach ($incidents as $incident)
+        {
+            $case = $incident->case_id ? $incident->Case : null;
+            if (!$incident->case_id || ($case && !$case->finalized_on && !$case->submitted_on))
+            {
+                return $incident;
+            }
+        }
+
+        return null;
     }
 
     /** Placeholder byline for a mapped owner whose account is gone. */
@@ -220,7 +230,7 @@ abstract class AbstractFlagger extends AbstractService
         return '[deleted #' . $userId . ']';
     }
 
-    protected function queueAssociationJobs(int $incidentId, int $userId, array $contentItems): void
+    protected function queueAssociationJobs(int $incidentId, array $contentItems): void
     {
         $jobManager = $this->app->jobManager();
 
@@ -251,7 +261,8 @@ abstract class AbstractFlagger extends AbstractService
 
         $jobManager->enqueue('USIPS\NCMEC:AssociateUser', [
             'incident_id' => $incidentId,
-            'user_ids' => [$userId],
+            'content_items' => $jobItems,
+            'resolve_users_from_content' => true,
             'time_limit_seconds' => $timeLimitSeconds,
         ]);
     }
@@ -360,6 +371,24 @@ abstract class AbstractFlagger extends AbstractService
             if ($pseudonymOwner)
             {
                 return $pseudonymOwner;
+            }
+        }
+
+        if ($entity instanceof Thread && $entity->first_post_id)
+        {
+            $firstPost = $entity->FirstPost;
+            if (!$firstPost instanceof Post)
+            {
+                $firstPost = $this->em()->find('XF:Post', $entity->first_post_id);
+            }
+
+            if ($firstPost instanceof Post)
+            {
+                $pseudonymOwner = $this->pseudonymOwnerForFlag($firstPost);
+                if ($pseudonymOwner)
+                {
+                    return $pseudonymOwner;
+                }
             }
         }
 

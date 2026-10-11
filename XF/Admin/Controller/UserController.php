@@ -20,9 +20,10 @@ class UserController extends XFCP_UserController
             $viewParams['nonFinalizedIncidents'] = \XF::visitor()->hasAdminPermission('usips_ncmec')
                 ? $this->finder('USIPS\NCMEC:Incident')
                     ->where('finalized_on', null)
+                    ->with('Case')
                     ->order('created_date', 'DESC')
                     ->fetch()
-                    ->filter(function ($incident) { return !$incident->isFinalized(); })
+                    ->filter(function ($incident) { return !$incident->isClosedToChanges(); })
                 : $this->em()->getEmptyCollection();
             $viewParams['timeLimitDefault'] = TimeLimit::getDefaultSeconds();
             $viewParams['timeLimitSelection'] = TimeLimit::normalizeSelection(null);
@@ -76,7 +77,7 @@ class UserController extends XFCP_UserController
                     // Don't silently create a new incident for a bad ID.
                     return $this->error(\XF::phrase('requested_page_not_found'), 404);
                 }
-                if ($incident->finalized_on || $incident->isFinalized())
+                if ($incident->isClosedToChanges())
                 {
                     return $this->error(\XF::phrase('usips_ncmec_incident_finalized_cannot_delete'));
                 }

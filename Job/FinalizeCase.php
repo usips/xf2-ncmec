@@ -13,6 +13,7 @@ class FinalizeCase extends AbstractJob
      * run before the submission halts instead of finishing the NCMEC report.
      */
     public const MAX_FILE_ATTEMPTS = 5;
+    private const REVIEW_REASON_UNVERIFIABLE_EVIDENCE_OWNER = 'unverifiable_evidence_owner';
 
     protected $defaultData = [
         'case_id' => 0,
@@ -63,6 +64,12 @@ class FinalizeCase extends AbstractJob
         {
             $case->finalized_on = \XF::$time;
             $case->save();
+        }
+
+        if ($this->hasUnverifiableEvidenceOwner($case))
+        {
+            return $this->haltSubmission($case, 'ALL',
+                self::REVIEW_REASON_UNVERIFIABLE_EVIDENCE_OWNER . ': Evidence is attributed to an owner who no longer has a verifiable account; report coverage cannot be confirmed. All evidence is retained for operator review.');
         }
 
         if (empty($this->data['user_ids']))
@@ -141,45 +148,10 @@ class FinalizeCase extends AbstractJob
 
             if ($openedReports->count() > 0)
             {
-                $currentIds = array_map('intval', $this->app->db()->fetchAllColumn('SELECT DISTINCT held.user_id
-                    FROM xf_usips_ncmec_incident_user AS held
-                    INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = held.incident_id
-                    WHERE incident.case_id = ? AND held.user_id > 0 LOCK IN SHARE MODE', $case->case_id));
-                $currentUsers = $this->app->em()->findByIds('XF:User', $currentIds);
-                if (!$currentUsers->count() || $currentUsers->count() !== count($currentIds))
+                $reason = $this->finalizeSubmittedCase($case);
+                if ($reason !== null)
                 {
-                    return $this->haltSubmission($case, 'ALL', 'A current incident subject has no corresponding user/report.');
-                }
-                $subjectGroups = $isSingleReport ? [$currentUsers] : $currentUsers;
-                foreach ($subjectGroups as $subjects)
-                {
-                    $verifier = $this->app->service('USIPS\NCMEC:Report\\Submitter', $case, $subjects);
-                    if ($verifier->countOutstandingEvidence() || $verifier->countUnacknowledgedContent())
-                    {
-                        return $this->haltSubmission($case, 'ALL',
-                            'Current incident subjects or evidence are absent from the finished reports and their immutable exports; a separate report is required.');
-                    }
-                }
-                // Every opened report was finished: mark the case submitted
-                if (!$case->submitted_on)
-                {
-                    $case->submitted_on = \XF::$time;
-                    $case->save();
-                }
-
-                // Finalize all incidents
-                foreach ($case->Incidents as $incident)
-                {
-                    if (!$incident->submitted_on)
-                    {
-                        // Submission bookkeeping is allowed after finalization,
-                        // while the entity's general finalized-edit guard stays
-                        // in force. Only this verified case's timestamps change.
-                        $this->app->db()->query('UPDATE xf_usips_ncmec_incident
-                            SET finalized_on = COALESCE(finalized_on, ?), submitted_on = ?
-                            WHERE incident_id = ? AND case_id = ? AND submitted_on IS NULL',
-                            [\XF::$time, \XF::$time, $incident->incident_id, $case->case_id]);
-                    }
+                    return $this->haltSubmission($case, 'ALL', $reason);
                 }
             }
             else
@@ -619,6 +591,129 @@ class FinalizeCase extends AbstractJob
             return $this->resume();
         }
         return $this->complete();
+    }
+
+    /**
+     * Tombstoned owners remain in the incident evidence associations but cannot
+     * be loaded as report subjects. Stop the whole case before submitting any
+     * subjects or entering cleanup so that their evidence cannot be silently
+     * omitted from a completed report.
+     */
+    protected function hasUnverifiableEvidenceOwner(\USIPS\NCMEC\Entity\CaseFile $case): bool
+    {
+        $db = $this->app->db();
+        $queries = [
+            "SELECT 1
+                FROM xf_usips_ncmec_incident_content AS evidence
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = evidence.incident_id
+                LEFT JOIN xf_user AS account ON account.user_id = evidence.user_id
+                WHERE incident.case_id = ? AND evidence.user_id > 0 AND account.user_id IS NULL
+                LIMIT 1 LOCK IN SHARE MODE",
+            "SELECT 1
+                FROM xf_usips_ncmec_incident_attachment_data AS evidence
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = evidence.incident_id
+                LEFT JOIN xf_user AS account ON account.user_id = evidence.user_id
+                WHERE incident.case_id = ? AND evidence.user_id > 0 AND account.user_id IS NULL
+                LIMIT 1 LOCK IN SHARE MODE",
+        ];
+        foreach ($queries as $query)
+        {
+            $unverifiable = $db->fetchOne($query, $case->case_id);
+            if ($unverifiable)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Serialize the final evidence coverage check with all association writers.
+     * The case row is locked first, followed by its current incident rows. The
+     * lock remains held while owner existence, report coverage, and status
+     * writes are checked, so a writer cannot add evidence between verification
+     * and the submitted timestamps.
+     */
+    protected function finalizeSubmittedCase(\USIPS\NCMEC\Entity\CaseFile $case): ?string
+    {
+        $db = $this->app->db();
+
+        return RecoveryDisposition::withTransaction($db, function () use ($case, $db): ?string
+        {
+            $caseState = $db->fetchRow('SELECT reported_person_id, finalized_on, submitted_on
+                FROM xf_usips_ncmec_case WHERE case_id = ? FOR UPDATE', $case->case_id);
+            if (!$caseState)
+            {
+                return 'The case record disappeared before terminal report verification.';
+            }
+            if (!$caseState['finalized_on'])
+            {
+                return 'The case is no longer finalized; terminal report verification was not applied.';
+            }
+
+            $incidentIds = array_map('intval', $db->fetchAllColumn('SELECT incident_id
+                FROM xf_usips_ncmec_incident WHERE case_id = ? ORDER BY incident_id FOR UPDATE', $case->case_id));
+            $this->onTerminalCoverageLockAcquired($case);
+
+            if ($this->hasUnverifiableEvidenceOwner($case))
+            {
+                return self::REVIEW_REASON_UNVERIFIABLE_EVIDENCE_OWNER
+                    . ': Evidence is attributed to an owner who no longer has a verifiable account; report coverage cannot be confirmed. All evidence is retained for operator review.';
+            }
+
+            $currentIds = array_map('intval', $db->fetchAllColumn('SELECT DISTINCT held.user_id
+                FROM xf_usips_ncmec_incident_user AS held
+                INNER JOIN xf_usips_ncmec_incident AS incident ON incident.incident_id = held.incident_id
+                WHERE incident.case_id = ? AND held.user_id > 0 LOCK IN SHARE MODE', $case->case_id));
+            if (!$currentIds)
+            {
+                return 'The case has no current incident subject/report to verify.';
+            }
+            $existingCurrentIds = array_map('intval', $db->fetchAllColumn('SELECT user_id FROM xf_user
+                WHERE user_id IN (' . $db->quote($currentIds) . ') LOCK IN SHARE MODE'));
+            if (count($existingCurrentIds) !== count($currentIds))
+            {
+                return 'A current incident subject has no corresponding user/report.';
+            }
+            $currentUsers = $this->app->em()->findByIds('XF:User', $existingCurrentIds);
+            if (!$currentUsers->count() || $currentUsers->count() !== count($currentIds))
+            {
+                return 'A current incident subject has no corresponding user/report.';
+            }
+
+            $isSingleReport = (bool)$caseState['reported_person_id'];
+            $subjectGroups = $isSingleReport ? [$currentUsers] : $currentUsers;
+            foreach ($subjectGroups as $subjects)
+            {
+                $verifier = $this->app->service('USIPS\NCMEC:Report\\Submitter', $case, $subjects);
+                if ($verifier->countOutstandingEvidence() || $verifier->countUnacknowledgedContent())
+                {
+                    return 'Current incident subjects or evidence are absent from the finished reports and their immutable exports; a separate report is required.';
+                }
+            }
+
+            if (!$caseState['submitted_on'])
+            {
+                $db->query('UPDATE xf_usips_ncmec_case SET submitted_on = ?
+                    WHERE case_id = ? AND submitted_on IS NULL', [\XF::$time, $case->case_id]);
+            }
+
+            if ($incidentIds)
+            {
+                $db->query('UPDATE xf_usips_ncmec_incident
+                    SET finalized_on = COALESCE(finalized_on, ?), submitted_on = ?
+                    WHERE case_id = ? AND incident_id IN (' . $db->quote($incidentIds) . ') AND submitted_on IS NULL',
+                    [\XF::$time, \XF::$time, $case->case_id]);
+            }
+
+            return null;
+        });
+    }
+
+    /** Test seam for deterministic writer/finalizer lock interleavings. */
+    protected function onTerminalCoverageLockAcquired(\USIPS\NCMEC\Entity\CaseFile $case): void
+    {
     }
 
     /**

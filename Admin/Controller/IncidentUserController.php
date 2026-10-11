@@ -206,110 +206,116 @@ class IncidentUserController extends AbstractController
         $user = $this->assertUserExists($userId);
         $incidentUser = $this->assertIncidentUserExists($incident, $user);
 
-        /** @var UserContentSelector $selector */
-        $selector = $this->service(UserContentSelector::class, $incident, $user);
-
-        $postedAttachmentIds = $this->filter('attachment_ids', 'array-uint');
-        $postedAttachmentIds = array_values(array_unique($postedAttachmentIds));
-
-        $attachmentsByDataId = [];
-        $uploaderIdsByDataId = [];
-
-        if ($postedAttachmentIds)
-        {
-            $attachments = $this->finder('XF:Attachment')
-                ->where('attachment_id', $postedAttachmentIds)
-                ->with(['Data', 'Data.User'])
-                ->fetch();
-
-            $selectedDataIds = [];
-            foreach ($attachments as $attachment)
+        return \USIPS\NCMEC\RecoveryDisposition::withIncidentAssociationTransaction(
+            $this->app(),
+            (int)$incident->incident_id,
+            function () use ($incident, $user, $incidentUser)
             {
-                if ($attachment->Data)
+                $postedAttachmentIds = $this->filter('attachment_ids', 'array-uint');
+                $postedAttachmentIds = array_values(array_unique($postedAttachmentIds));
+
+                $attachmentsByDataId = [];
+                $uploaderIdsByDataId = [];
+
+                if ($postedAttachmentIds)
                 {
-                    $selectedDataIds[] = (int) $attachment->Data->data_id;
+                    $attachments = $this->finder('XF:Attachment')
+                        ->where('attachment_id', $postedAttachmentIds)
+                        ->with(['Data', 'Data.User'])
+                        ->fetch();
+
+                    $selectedDataIds = [];
+                    foreach ($attachments as $attachment)
+                    {
+                        if ($attachment->Data)
+                        {
+                            $selectedDataIds[] = (int) $attachment->Data->data_id;
+                        }
+                    }
+                    $identityAccess = $this->pseudonymIdentityAccess();
+                    $uploaderIdsByDataId = $identityAccess
+                        ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($selectedDataIds)
+                        : [];
+
+                    foreach ($attachments as $attachment)
+                    {
+                        $data = $attachment->Data;
+                        if (!$data)
+                        {
+                            continue;
+                        }
+                        $dataId = (int) $data->data_id;
+                        $uploaderId = array_key_exists($dataId, $uploaderIdsByDataId)
+                            ? (int) $uploaderIdsByDataId[$dataId]
+                            : (int) $data->user_id;
+                        if ($uploaderId !== (int) $user->user_id)
+                        {
+                            continue;
+                        }
+
+                        $attachmentsByDataId[$dataId] = $attachment;
+                    }
                 }
+
+                // The case-row lock serializes replacement with finalization.
+                // Read current association rows explicitly: this request may
+                // have taken a REPEATABLE READ snapshot before it waited for
+                // that lock, so a Finder can otherwise calculate a stale diff.
+                $currentDataIds = array_map('intval', $this->app()->db()->fetchAllColumn(
+                    'SELECT data_id FROM xf_usips_ncmec_incident_attachment_data
+                    WHERE incident_id = ? AND user_id = ? ORDER BY data_id FOR UPDATE',
+                    [(int)$incident->incident_id, (int)$user->user_id]
+                ));
+
+                $desiredDataIds = array_keys($attachmentsByDataId);
+
+                $dataIdsToRemove = array_diff($currentDataIds, $desiredDataIds);
+                $dataIdsToAdd = array_diff($desiredDataIds, $currentDataIds);
+
+                /** @var \USIPS\NCMEC\Service\Incident\AttachmentManager $attachmentManager */
+                $attachmentManager = $this->service('USIPS\\NCMEC:Incident\\AttachmentManager');
+
+                /** @var \USIPS\NCMEC\Service\Incident\Creator $creator */
+                $creator = $this->service('USIPS\\NCMEC:Incident\\Creator');
+                $creator->setIncident($incident);
+
+                foreach ($dataIdsToRemove as $dataId)
+                {
+                    $attachmentManager->removeAttachmentFromIncident($incident->incident_id, $dataId);
+                }
+
+                $attachmentsToAdd = [];
+                foreach ($dataIdsToAdd as $dataId)
+                {
+                    $attachment = $attachmentsByDataId[$dataId];
+                    $data = $attachment->Data;
+
+                    $attachmentManager->addAttachmentToIncident(
+                        $incident->incident_id,
+                        $dataId,
+                        array_key_exists((int) $dataId, $uploaderIdsByDataId)
+                            ? (int) $uploaderIdsByDataId[(int) $dataId]
+                            : (int) $data->user_id,
+                        $data->User && (int) $data->User->user_id === (int) $user->user_id
+                            ? $data->User->username
+                            : $user->username
+                    );
+
+                    $attachmentsToAdd[] = $attachment;
+                }
+
+                if ($attachmentsToAdd)
+                {
+                    $associatedItems = $creator->associateContent($attachmentsToAdd);
+                    $creator->closeReportsForContent($associatedItems);
+                    $creator->deleteContent($associatedItems);
+                }
+
+                return $this->redirect(
+                    $this->buildLink('ncmec-incidents/user', $incidentUser),
+                    \XF::phrase('changes_saved')
+                );
             }
-            $identityAccess = $this->pseudonymIdentityAccess();
-            $uploaderIdsByDataId = $identityAccess
-                ? $identityAccess->attachmentOwnerIdsByDataIdForIncidentAssociation($selectedDataIds)
-                : [];
-
-            foreach ($attachments as $attachment)
-            {
-                $data = $attachment->Data;
-                if (!$data)
-                {
-                    continue;
-                }
-                $dataId = (int) $data->data_id;
-                $uploaderId = array_key_exists($dataId, $uploaderIdsByDataId)
-                    ? (int) $uploaderIdsByDataId[$dataId]
-                    : (int) $data->user_id;
-                if ($uploaderId !== (int) $user->user_id)
-                {
-                    continue;
-                }
-
-                $attachmentsByDataId[$dataId] = $attachment;
-            }
-        }
-
-        $associatedAttachments = $selector->getAssociatedAttachments();
-
-        $currentDataIds = [];
-        foreach ($associatedAttachments as $associated)
-        {
-            $currentDataIds[] = (int) $associated->data_id;
-        }
-
-        $desiredDataIds = array_keys($attachmentsByDataId);
-
-        $dataIdsToRemove = array_diff($currentDataIds, $desiredDataIds);
-        $dataIdsToAdd = array_diff($desiredDataIds, $currentDataIds);
-
-        /** @var \USIPS\NCMEC\Service\Incident\AttachmentManager $attachmentManager */
-        $attachmentManager = $this->service('USIPS\\NCMEC:Incident\\AttachmentManager');
-
-        /** @var \USIPS\NCMEC\Service\Incident\Creator $creator */
-        $creator = $this->service('USIPS\\NCMEC:Incident\\Creator');
-        $creator->setIncident($incident);
-
-        foreach ($dataIdsToRemove as $dataId)
-        {
-            $attachmentManager->removeAttachmentFromIncident($incident->incident_id, $dataId);
-        }
-
-        $attachmentsToAdd = [];
-        foreach ($dataIdsToAdd as $dataId)
-        {
-            $attachment = $attachmentsByDataId[$dataId];
-            $data = $attachment->Data;
-
-            $attachmentManager->addAttachmentToIncident(
-                $incident->incident_id,
-                $dataId,
-                array_key_exists((int) $dataId, $uploaderIdsByDataId)
-                    ? (int) $uploaderIdsByDataId[(int) $dataId]
-                    : (int) $data->user_id,
-                $data->User && (int) $data->User->user_id === (int) $user->user_id
-                    ? $data->User->username
-                    : $user->username
-            );
-
-            $attachmentsToAdd[] = $attachment;
-        }
-
-        if ($attachmentsToAdd)
-        {
-            $associatedItems = $creator->associateContent($attachmentsToAdd);
-            $creator->closeReportsForContent($associatedItems);
-            $creator->deleteContent($associatedItems);
-        }
-
-        return $this->redirect(
-            $this->buildLink('ncmec-incidents/user', $incidentUser),
-            \XF::phrase('changes_saved')
         );
     }
 

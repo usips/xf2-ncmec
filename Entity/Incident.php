@@ -2,6 +2,7 @@
 
 namespace USIPS\NCMEC\Entity;
 
+use USIPS\NCMEC\RecoveryDisposition;
 use XF\Mvc\Entity\Entity;
 use XF\Mvc\Entity\Structure;
 
@@ -92,6 +93,43 @@ class Incident extends Entity
         }
     }
 
+    protected function _saveToSource()
+    {
+        if ($this->isChanged('case_id') || ($this->isInsert() && $this->case_id))
+        {
+            RecoveryDisposition::lockIncidentCaseReassignment(
+                $this->app(),
+                (int)$this->incident_id,
+                (int)$this->getExistingValue('case_id'),
+                (int)$this->case_id,
+                $this->isInsert()
+            );
+        }
+
+        return parent::_saveToSource();
+    }
+
+    protected function _deleteFromSource(): int
+    {
+        try
+        {
+            RecoveryDisposition::assertIncidentAssociationOpen($this->app(), (int)$this->incident_id);
+            return parent::_deleteFromSource();
+        }
+        catch (\Throwable $e)
+        {
+            // XF's final Entity::delete() does not catch source-hook failures.
+            // Unwind only the level delete() opened (never the caller's own
+            // transaction) so a stale entity cannot leak its delete savepoint.
+            RecoveryDisposition::abortOwnedWriteLevel($this->db());
+            $this->_deleted = false;
+            $this->_writeRunning = false;
+            $this->_writePending = false;
+            $this->em()->detachEntity($this);
+            throw $e;
+        }
+    }
+
     public function isFinalized()
     {
         if ($this->case_id && $this->Case)
@@ -99,6 +137,20 @@ class Incident extends Entity
             return (bool) $this->Case->finalized_on;
         }
         return false;
+    }
+
+    /**
+     * True once the incident or its case is finalizing or submitted. Mirrors
+     * RecoveryDisposition::lockOpenCaseRow(), which is the authoritative check.
+     */
+    public function isClosedToChanges(): bool
+    {
+        if ($this->finalized_on)
+        {
+            return true;
+        }
+
+        return $this->case_id && $this->Case && ($this->Case->finalized_on || $this->Case->submitted_on);
     }
 
     public static function getWithEverything()

@@ -2,6 +2,7 @@
 
 namespace USIPS\NCMEC\Entity;
 
+use USIPS\NCMEC\RecoveryDisposition;
 use XF\Mvc\Entity\Entity;
 use XF\Mvc\Entity\Structure;
 
@@ -63,6 +64,12 @@ class IncidentAttachmentData extends Entity
         }
     }
 
+    protected function _saveToSource()
+    {
+        RecoveryDisposition::assertIncidentAssociationOpen($this->app(), (int)$this->incident_id);
+        return parent::_saveToSource();
+    }
+
     protected function _postSave()
     {
         parent::_postSave();
@@ -81,6 +88,27 @@ class IncidentAttachmentData extends Entity
         if ($this->Incident && $this->Incident->finalized_on)
         {
             $this->error(\XF::phrase('usips_ncmec_incident_finalized_cannot_delete'));
+        }
+    }
+
+    protected function _deleteFromSource(): int
+    {
+        try
+        {
+            RecoveryDisposition::assertIncidentAssociationOpen($this->app(), (int)$this->incident_id);
+            return parent::_deleteFromSource();
+        }
+        catch (\Throwable $e)
+        {
+            // XF's final Entity::delete() does not catch source-hook failures.
+            // Unwind only the level delete() opened (never the caller's own
+            // transaction) so a stale entity cannot leak its delete savepoint.
+            RecoveryDisposition::abortOwnedWriteLevel($this->db());
+            $this->_deleted = false;
+            $this->_writeRunning = false;
+            $this->_writePending = false;
+            $this->em()->detachEntity($this);
+            throw $e;
         }
     }
 

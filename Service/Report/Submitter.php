@@ -143,77 +143,82 @@ class Submitter extends AbstractService
         $results = [];
         $toUpload = []; // data_id => ['ad'=>AttachmentData,'rf'=>ReportFile,'temp'=>path]
         $toDetail = []; // data_id => ['ad'=>AttachmentData,'rf'=>ReportFile] (uploaded, /fileinfo outstanding)
-
-        // Phase A (serial DB): ensure a ReportFile row per attachment and work
-        // out what each one still needs.
-        foreach ($attachmentDataList as $attachmentData)
-        {
-            $dataId = $attachmentData->data_id;
-            if (isset($results[$dataId]) || isset($toUpload[$dataId]) || isset($toDetail[$dataId]))
-            {
-                continue; // same attachment listed twice
-            }
-
-            $reportFile = $this->prepareReportFileForAttachment($attachmentData);
-
-            if ($reportFile->ncmec_file_id)
-            {
-                if ($reportFile->file_details_submitted)
-                {
-                    $results[$dataId] = ['ok' => true, 'error' => '', 'cleanup' => 'retained'];
-                }
-                else
-                {
-                    // Uploaded earlier but /fileinfo never succeeded: resend it
-                    // and keep our copy until the whole report is finished.
-                    $toDetail[$dataId] = ['ad' => $attachmentData, 'rf' => $reportFile];
-                }
-                continue;
-            }
-
-            $sourceRow = ContentExport::readEntity($attachmentData);
-            if (!$sourceRow)
-            {
-                $results[$dataId] = ['ok' => false, 'error' => 'attachment source disappeared before staging'];
-                continue;
-            }
-            // Association listeners update preservation counters with direct
-            // SQL, so a cached entity can lag the stored source before upload.
-            // Stage from a fresh entity built from this current row, while the
-            // second read below still detects changes during staging.
-            $this->em()->detachEntity($attachmentData);
-            $attachmentData = $this->em()->instantiateEntity('XF:AttachmentData', $sourceRow);
-            $reportFile->original_file_name = $attachmentData->filename;
-            $snapshot = ContentExport::fingerprint($sourceRow);
-            $tempFile = $this->stageAttachmentToTemp($attachmentData);
-            if ($tempFile === null)
-            {
-                // Keep the original when storage or a partial/corrupt read
-                // prevents staging bytes matching the attachment metadata.
-                $error = 'file could not be staged with its recorded size and MD5 (' . $attachmentData->getAbstractedDataPath() . ')';
-                \XF::logError("NCMEC: evidence data_id {$dataId} for report #{$this->report->report_id}: {$error}");
-                $results[$dataId] = ['ok' => false, 'error' => $error];
-                continue;
-            }
-            $stagedRow = ContentExport::readEntity($attachmentData);
-            if (!$stagedRow || !hash_equals($snapshot, ContentExport::fingerprint($stagedRow)))
-            {
-                @unlink($tempFile);
-                $results[$dataId] = ['ok' => false, 'error' => 'attachment source changed while staging'];
-                continue;
-            }
-            $reportFile->attachment_snapshot = $snapshot;
-            $reportFile->save();
-
-            $toUpload[$dataId] = [
-                'ad' => $attachmentData,
-                'rf' => $reportFile,
-                'temp' => $tempFile,
-            ];
-        }
+        $stagedPaths = [];
 
         try
         {
+            // Phase A (serial DB): ensure a ReportFile row per attachment and work
+            // out what each one still needs.
+            foreach ($attachmentDataList as $attachmentData)
+            {
+                $dataId = $attachmentData->data_id;
+                if (isset($results[$dataId]) || isset($toUpload[$dataId]) || isset($toDetail[$dataId]))
+                {
+                    continue; // same attachment listed twice
+                }
+
+                $reportFile = $this->prepareReportFileForAttachment($attachmentData);
+
+                if ($reportFile->ncmec_file_id)
+                {
+                    if ($reportFile->file_details_submitted)
+                    {
+                        $results[$dataId] = ['ok' => true, 'error' => '', 'cleanup' => 'retained'];
+                    }
+                    else
+                    {
+                        // Uploaded earlier but /fileinfo never succeeded: resend it
+                        // and keep our copy until the whole report is finished.
+                        $toDetail[$dataId] = ['ad' => $attachmentData, 'rf' => $reportFile];
+                    }
+                    continue;
+                }
+
+                $sourceRow = ContentExport::readEntity($attachmentData);
+                if (!$sourceRow)
+                {
+                    $results[$dataId] = ['ok' => false, 'error' => 'attachment source disappeared before staging'];
+                    continue;
+                }
+                // Association listeners update preservation counters with direct
+                // SQL, so a cached entity can lag the stored source before upload.
+                // Stage from a fresh entity built from this current row, while the
+                // second read below still detects changes during staging.
+                $this->em()->detachEntity($attachmentData);
+                $attachmentData = $this->em()->instantiateEntity('XF:AttachmentData', $sourceRow);
+                $reportFile->original_file_name = $attachmentData->filename;
+                $snapshot = ContentExport::fingerprint($sourceRow);
+                $tempFile = $this->stageAttachmentToTemp($attachmentData);
+                if ($tempFile === null)
+                {
+                    // Keep the original when storage or a partial/corrupt read
+                    // prevents staging bytes matching the attachment metadata.
+                    $error = 'file could not be staged with its recorded size and MD5 (' . $attachmentData->getAbstractedDataPath() . ')';
+                    \XF::logError("NCMEC: evidence data_id {$dataId} for report #{$this->report->report_id}: {$error}");
+                    $results[$dataId] = ['ok' => false, 'error' => $error];
+                    continue;
+                }
+                // Track every complete stage before source re-reads or entity saves
+                // can throw; $toUpload is populated only after those operations.
+                $stagedPaths[] = $tempFile;
+
+                $stagedRow = ContentExport::readEntity($attachmentData);
+                if (!$stagedRow || !hash_equals($snapshot, ContentExport::fingerprint($stagedRow)))
+                {
+                    @unlink($tempFile);
+                    $results[$dataId] = ['ok' => false, 'error' => 'attachment source changed while staging'];
+                    continue;
+                }
+                $reportFile->attachment_snapshot = $snapshot;
+                $reportFile->save();
+
+                $toUpload[$dataId] = [
+                    'ad' => $attachmentData,
+                    'rf' => $reportFile,
+                    'temp' => $tempFile,
+                ];
+            }
+
             // Phase B (parallel): upload the staged files.
             if ($toUpload)
             {
@@ -282,11 +287,11 @@ class Submitter extends AbstractService
         }
         finally
         {
-            foreach ($toUpload as $p)
+            foreach ($stagedPaths as $path)
             {
-                if (isset($p['temp']) && is_string($p['temp']) && file_exists($p['temp']))
+                if (is_string($path) && file_exists($path))
                 {
-                    @unlink($p['temp']);
+                    @unlink($path);
                 }
             }
         }

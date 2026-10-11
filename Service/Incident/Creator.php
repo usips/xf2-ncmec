@@ -3,6 +3,8 @@
 namespace USIPS\NCMEC\Service\Incident;
 
 use USIPS\NCMEC\Entity\Incident;
+use USIPS\NCMEC\Exception\IncidentAssociationBatchFailure;
+use USIPS\NCMEC\RecoveryDisposition;
 use USIPS\NCMEC\Util\TimeLimit;
 use XF\Entity\Attachment;
 use XF\Entity\Post;
@@ -17,6 +19,27 @@ use XF\Util\Str;
 class Creator extends AbstractService
 {
     protected $incident;
+    protected function withIncidentAssociationTransaction(callable $callback)
+    {
+        $incidentId = $this->incident ? (int)$this->incident->incident_id : 0;
+        return RecoveryDisposition::withIncidentAssociationTransaction($this->app, $incidentId, $callback);
+    }
+
+    protected function withAssociationItemTransaction(callable $callback)
+    {
+        try
+        {
+            return RecoveryDisposition::withTransaction($this->db(), $callback);
+        }
+        catch (\Throwable $e)
+        {
+            // Entity::save() catches Exception but not Error; an Error after
+            // source insertion can leave a rolled-back entity attached to the
+            // manager. Make later reads reflect the restored database state.
+            $this->em()->clearEntityCache();
+            throw $e;
+        }
+    }
 
     public function __construct(\XF\App $app)
     {
@@ -53,6 +76,14 @@ class Creator extends AbstractService
     // Attachment association methods
     public function associateAttachments(iterable $attachments)
     {
+        return $this->withIncidentAssociationTransaction(function () use ($attachments)
+        {
+            return $this->associateAttachmentsUnlocked($attachments);
+        });
+    }
+
+    private function associateAttachmentsUnlocked(iterable $attachments)
+    {
         $dataIds = [];
 
         foreach ($attachments as $attachment)
@@ -77,6 +108,14 @@ class Creator extends AbstractService
 
     public function disassociateAttachments(array $dataIds)
     {
+        return $this->withIncidentAssociationTransaction(function () use ($dataIds)
+        {
+            return $this->disassociateAttachmentsUnlocked($dataIds);
+        });
+    }
+
+    private function disassociateAttachmentsUnlocked(array $dataIds)
+    {
         $attachmentManager = $this->service('USIPS\NCMEC:Incident\AttachmentManager');
         
         foreach ($dataIds as $dataId)
@@ -89,6 +128,14 @@ class Creator extends AbstractService
      * Associate arbitrary attachment payloads by data id and ensure uploader users are linked.
      */
     public function associateAttachmentsByDataIds(array $dataIds)
+    {
+        return $this->withIncidentAssociationTransaction(function () use ($dataIds)
+        {
+            return $this->associateAttachmentsByDataIdsUnlocked($dataIds);
+        });
+    }
+
+    private function associateAttachmentsByDataIdsUnlocked(array $dataIds)
     {
         $dataIds = array_unique(array_map('intval', $dataIds));
         if (!$dataIds)
@@ -120,36 +167,41 @@ class Creator extends AbstractService
             $dataId = (int) $data->data_id;
             try
             {
-                $userId = array_key_exists($dataId, $uploaderIdsByDataId)
-                    ? (int) $uploaderIdsByDataId[$dataId]
-                    : (int) $data->user_id;
-                if (!$userId)
+                $this->withAssociationItemTransaction(function () use ($data, $dataId, $uploaderIdsByDataId, $attachmentManager, &$userIds): void
                 {
-                    continue;
-                }
+                    $userId = array_key_exists($dataId, $uploaderIdsByDataId)
+                        ? (int) $uploaderIdsByDataId[$dataId]
+                        : (int) $data->user_id;
+                    if (!$userId)
+                    {
+                        return;
+                    }
 
-                $user = $data->User && (int) $data->User->user_id === $userId
-                    ? $data->User
-                    : $this->em()->find('XF:User', $userId);
-                $username = $user
-                    ? Str::substr($user->username, 0, 50)
-                    : $this->deletedOwnerUsername($userId);
+                    $user = $data->User && (int) $data->User->user_id === $userId
+                        ? $data->User
+                        : $this->em()->find('XF:User', $userId);
+                    $username = $user
+                        ? Str::substr($user->username, 0, 50)
+                        : $this->deletedOwnerUsername($userId);
 
-                $created = $attachmentManager->addAttachmentToIncident(
-                    $this->incident->incident_id,
-                    $dataId,
-                    $userId,
-                    $username
-                );
+                    $created = $attachmentManager->addAttachmentToIncident(
+                        $this->incident->incident_id,
+                        $dataId,
+                        $userId,
+                        $username
+                    );
 
-                if ($created)
-                {
-                    $attachmentManager->updateIncidentCount($dataId);
-                }
+                    if ($created)
+                    {
+                        $attachmentManager->updateIncidentCount($dataId);
+                    }
 
-                $userIds[] = $userId;
+                    $userIds[] = $userId;
+                });
             }
-            catch (\Throwable $e)
+            // Only validation (PrintableException) failures are isolated per item; any other
+            // error may leave the transaction unusable, so it aborts the whole batch to keep evidence consistent.
+            catch (\XF\PrintableException $e)
             {
                 $failures[] = 'attachment data #' . $dataId;
                 \XF::logException($e, false, 'NCMEC incident attachment association failed for data #' . $dataId . ': ');
@@ -169,6 +221,14 @@ class Creator extends AbstractService
      * Ensure each attachment uploader is recorded as an incident user without duplicating logic.
      */
     public function associateAttachmentUsers(iterable $attachments)
+    {
+        return $this->withIncidentAssociationTransaction(function () use ($attachments)
+        {
+            return $this->associateAttachmentUsersUnlocked($attachments);
+        });
+    }
+
+    private function associateAttachmentUsersUnlocked(iterable $attachments)
     {
         $attachmentList = [];
         $dataIds = [];
@@ -210,6 +270,14 @@ class Creator extends AbstractService
      * Link users to the active incident, refreshing usernames and user-field state as needed.
      */
     public function associateUsersByIds(array $userIds)
+    {
+        return $this->withIncidentAssociationTransaction(function () use ($userIds)
+        {
+            return $this->associateUsersByIdsUnlocked($userIds);
+        });
+    }
+
+    private function associateUsersByIdsUnlocked(array $userIds)
     {
         $userIds = array_unique(array_map('intval', $userIds));
         if (!$userIds)
@@ -265,6 +333,14 @@ class Creator extends AbstractService
      */
     public function associateUserCascade(int $userId, ?int $timeLimitSeconds = null, bool $includeContent = true, bool $includeAttachments = true): void
     {
+        $this->withIncidentAssociationTransaction(function () use ($userId, $timeLimitSeconds, $includeContent, $includeAttachments)
+        {
+            $this->associateUserCascadeUnlocked($userId, $timeLimitSeconds, $includeContent, $includeAttachments);
+        });
+    }
+
+    private function associateUserCascadeUnlocked(int $userId, ?int $timeLimitSeconds = null, bool $includeContent = true, bool $includeAttachments = true): void
+    {
         $userId = (int) $userId;
         if (!$userId)
         {
@@ -297,6 +373,14 @@ class Creator extends AbstractService
     }
 
     public function disassociateUsers(array $userIds)
+    {
+        return $this->withIncidentAssociationTransaction(function () use ($userIds)
+        {
+            return $this->disassociateUsersUnlocked($userIds);
+        });
+    }
+
+    private function disassociateUsersUnlocked(array $userIds)
     {
         if (!$userIds)
         {
@@ -350,6 +434,14 @@ class Creator extends AbstractService
     // Content association methods
     public function associateContent(iterable $attachments)
     {
+        return $this->withIncidentAssociationTransaction(function () use ($attachments)
+        {
+            return $this->associateContentUnlocked($attachments);
+        });
+    }
+
+    private function associateContentUnlocked(iterable $attachments)
+    {
         $contentKeys = [];
         foreach ($attachments as $attachment)
         {
@@ -387,89 +479,94 @@ class Creator extends AbstractService
         {
             try
             {
-                $entity = $this->getContentEntity($data['content_type']);
-                if (!$entity)
+                $this->withAssociationItemTransaction(function () use ($key, $data, $authorIdsByPostId, &$userIds, &$recorded): void
                 {
-                    continue;
-                }
-
-                $content = $this->em()->find($entity, $data['content_id']);
-                if (!$content)
-                {
-                    continue;
-                }
-
-                $contentId = (int) $data['content_id'];
-                $hasPseudonymMapping = $data['content_type'] === 'post'
-                    && array_key_exists($contentId, $authorIdsByPostId);
-                $userId = $hasPseudonymMapping
-                    ? (int) $authorIdsByPostId[$contentId]
-                    : (int) $content->user_id;
-                if (!$userId)
-                {
-                    // Skipped items must not come back in the result: callers
-                    // close reports for everything returned, and nothing was
-                    // recorded for this content.
-                    continue;
-                }
-                $user = $content->User && (int) $content->User->user_id === $userId
-                    ? $content->User
-                    : $this->em()->find('XF:User', $userId);
-                $username = $user
-                    ? Str::substr($user->username, 0, 50)
-                    : $this->deletedOwnerUsername($userId);
-
-                // Refresh stale public-owner rows so an earlier zero-owner association
-                // cannot survive after the private NCMEC attribution is available.
-                $existing = $this->finder('USIPS\NCMEC:IncidentContent')
-                    ->where('incident_id', $this->incident->incident_id)
-                    ->where('content_type', $data['content_type'])
-                    ->where('content_id', $data['content_id'])
-                    ->fetchOne();
-                if ($existing)
-                {
-                    $changed = false;
-                    if ((int) $existing->user_id !== $userId)
+                    $entity = $this->getContentEntity($data['content_type']);
+                    if (!$entity)
                     {
-                        $existing->user_id = $userId;
-                        $changed = true;
+                        return;
                     }
-                    // A placeholder byline must never replace a recorded real
-                    // one; it only fills rows that have no better attribution.
-                    if ($existing->username !== $username
-                        && !(!$user && !$this->isDeletedOwnerPlaceholder($existing->username)))
-                    {
-                        $existing->username = $username;
-                        $changed = true;
-                    }
-                    if ($changed)
-                    {
-                        $existing->save();
-                    }
-                }
-                else
-                {
-                    $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
-                    $incidentContent->incident_id = $this->incident->incident_id;
-                    $incidentContent->content_type = $data['content_type'];
-                    $incidentContent->content_id = $data['content_id'];
-                    $incidentContent->user_id = $userId;
-                    $incidentContent->username = $username;
-                    $incidentContent->save();
-                }
 
-                // Only a private pseudonym attribution authorizes linking the
-                // author as an incident user here. Public content authors are
-                // linked by the caller's own user-association step; flagging
-                // every public author of attachment-bearing content over-links.
-                if ($hasPseudonymMapping)
-                {
-                    $userIds[] = $userId;
-                }
+                    $content = $this->em()->find($entity, $data['content_id']);
+                    if (!$content)
+                    {
+                        return;
+                    }
 
-                $recorded[$key] = $data;
+                    $contentId = (int) $data['content_id'];
+                    $hasPseudonymMapping = $data['content_type'] === 'post'
+                        && array_key_exists($contentId, $authorIdsByPostId);
+                    $userId = $hasPseudonymMapping
+                        ? (int) $authorIdsByPostId[$contentId]
+                        : (int) $content->user_id;
+                    if (!$userId)
+                    {
+                        // Skipped items must not come back in the result: callers
+                        // close reports for everything returned, and nothing was
+                        // recorded for this content.
+                        return;
+                    }
+                    $user = $content->User && (int) $content->User->user_id === $userId
+                        ? $content->User
+                        : $this->em()->find('XF:User', $userId);
+                    $username = $user
+                        ? Str::substr($user->username, 0, 50)
+                        : $this->deletedOwnerUsername($userId);
+
+                    // Refresh stale public-owner rows so an earlier zero-owner association
+                    // cannot survive after the private NCMEC attribution is available.
+                    $existing = $this->finder('USIPS\NCMEC:IncidentContent')
+                        ->where('incident_id', $this->incident->incident_id)
+                        ->where('content_type', $data['content_type'])
+                        ->where('content_id', $data['content_id'])
+                        ->fetchOne();
+                    if ($existing)
+                    {
+                        $changed = false;
+                        if ((int) $existing->user_id !== $userId)
+                        {
+                            $existing->user_id = $userId;
+                            $changed = true;
+                        }
+                        // A placeholder byline must never replace a recorded real
+                        // one; it only fills rows that have no better attribution.
+                        if ($existing->username !== $username
+                            && !(!$user && !$this->isDeletedOwnerPlaceholder($existing->username)))
+                        {
+                            $existing->username = $username;
+                            $changed = true;
+                        }
+                        if ($changed)
+                        {
+                            $existing->save();
+                        }
+                    }
+                    else
+                    {
+                        $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
+                        $incidentContent->incident_id = $this->incident->incident_id;
+                        $incidentContent->content_type = $data['content_type'];
+                        $incidentContent->content_id = $data['content_id'];
+                        $incidentContent->user_id = $userId;
+                        $incidentContent->username = $username;
+                        $incidentContent->save();
+                    }
+
+                    // Only a private pseudonym attribution authorizes linking the
+                    // author as an incident user here. Public content authors are
+                    // linked by the caller's own user-association step; flagging
+                    // every public author of attachment-bearing content over-links.
+                    if ($hasPseudonymMapping)
+                    {
+                        $userIds[] = $userId;
+                    }
+
+                    $recorded[$key] = $data;
+                });
             }
-            catch (\Throwable $e)
+            // Only validation (PrintableException) failures are isolated per item; any other
+            // error may leave the transaction unusable, so it aborts the whole batch to keep evidence consistent.
+            catch (\XF\PrintableException $e)
             {
                 $failures[] = $data['content_type'] . ' #' . (int) $data['content_id'];
                 \XF::logException($e, false, 'NCMEC incident content association failed for '
@@ -492,6 +589,14 @@ class Creator extends AbstractService
      */
     public function associateContentByIds(array $contentItems)
     {
+        return $this->withIncidentAssociationTransaction(function () use ($contentItems)
+        {
+            return $this->associateContentByIdsUnlocked($contentItems);
+        });
+    }
+
+    private function associateContentByIdsUnlocked(array $contentItems)
+    {
         $pendingUserIds = [];
         $postIds = [];
         foreach ($contentItems as $contentData)
@@ -511,94 +616,99 @@ class Creator extends AbstractService
         {
             try
             {
-                if (empty($contentData['content_type']) || empty($contentData['content_id']))
+                $this->withAssociationItemTransaction(function () use ($contentData, $authorIdsByPostId, &$pendingUserIds): void
                 {
-                    continue;
-                }
-
-                $contentType = $contentData['content_type'];
-                $contentId = (int) $contentData['content_id'];
-                $userId = isset($contentData['user_id']) ? (int) $contentData['user_id'] : 0;
-                $username = $contentData['username'] ?? '';
-                if ($contentType === 'post' && array_key_exists($contentId, $authorIdsByPostId)
-                    && (int) $authorIdsByPostId[$contentId] > 0)
-                {
-                    $userId = (int) $authorIdsByPostId[$contentId];
-                    $author = $this->em()->find('XF:User', $userId);
-                    $username = $author
-                        ? Str::substr($author->username, 0, 50)
-                        : $this->deletedOwnerUsername($userId);
-                }
-
-                if (!$userId || $username === '')
-                {
-                    $entity = $this->findContentEntityInstance($contentType, $contentId);
-                    if ($entity)
+                    if (empty($contentData['content_type']) || empty($contentData['content_id']))
                     {
-                        $owner = $this->resolveContentOwner($entity);
-                        if ($owner)
+                        return;
+                    }
+
+                    $contentType = $contentData['content_type'];
+                    $contentId = (int) $contentData['content_id'];
+                    $userId = isset($contentData['user_id']) ? (int) $contentData['user_id'] : 0;
+                    $username = $contentData['username'] ?? '';
+                    if ($contentType === 'post' && array_key_exists($contentId, $authorIdsByPostId)
+                        && (int) $authorIdsByPostId[$contentId] > 0)
+                    {
+                        $userId = (int) $authorIdsByPostId[$contentId];
+                        $author = $this->em()->find('XF:User', $userId);
+                        $username = $author
+                            ? Str::substr($author->username, 0, 50)
+                            : $this->deletedOwnerUsername($userId);
+                    }
+
+                    if (!$userId || $username === '')
+                    {
+                        $entity = $this->findContentEntityInstance($contentType, $contentId);
+                        if ($entity)
                         {
-                            if (!$userId)
+                            $owner = $this->resolveContentOwner($entity);
+                            if ($owner)
                             {
-                                $userId = $owner->user_id;
-                            }
-                            if ($username === '')
-                            {
-                                $username = Str::substr($owner->username, 0, 50);
+                                if (!$userId)
+                                {
+                                    $userId = $owner->user_id;
+                                }
+                                if ($username === '')
+                                {
+                                    $username = Str::substr($owner->username, 0, 50);
+                                }
                             }
                         }
                     }
-                }
 
-                if (!$userId)
-                {
-                    continue;
-                }
-                if ($username === '')
-                {
-                    // The preserved owner account no longer exists; keep the
-                    // attribution instead of recording an empty byline.
-                    $username = $this->deletedOwnerUsername($userId);
-                }
-
-                $pendingUserIds[] = $userId;
-
-                $username = Str::substr($username, 0, 50);
-
-                $existing = $this->finder('USIPS\NCMEC:IncidentContent')
-                    ->where('incident_id', $this->incident->incident_id)
-                    ->where('content_type', $contentType)
-                    ->where('content_id', $contentId)
-                    ->fetchOne();
-
-                if ($existing)
-                {
-                    // A placeholder byline must never replace a recorded real
-                    // one; it only fills rows that have no better attribution.
-                    $keepUsername = $this->isDeletedOwnerPlaceholder($username)
-                        && !$this->isDeletedOwnerPlaceholder($existing->username);
-                    if ((int) $existing->user_id !== $userId || ($existing->username !== $username && !$keepUsername))
+                    if (!$userId)
                     {
-                        $existing->user_id = $userId;
-                        if (!$keepUsername)
-                        {
-                            $existing->username = $username;
-                        }
-                        $existing->save();
+                        return;
+                    }
+                    if ($username === '')
+                    {
+                        // The preserved owner account no longer exists; keep the
+                        // attribution instead of recording an empty byline.
+                        $username = $this->deletedOwnerUsername($userId);
                     }
 
-                    continue;
-                }
+                    $username = Str::substr($username, 0, 50);
 
-                $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
-                $incidentContent->incident_id = $this->incident->incident_id;
-                $incidentContent->content_type = $contentType;
-                $incidentContent->content_id = $contentId;
-                $incidentContent->user_id = $userId;
-                $incidentContent->username = $username;
-                $incidentContent->save();
+                    $existing = $this->finder('USIPS\NCMEC:IncidentContent')
+                        ->where('incident_id', $this->incident->incident_id)
+                        ->where('content_type', $contentType)
+                        ->where('content_id', $contentId)
+                        ->fetchOne();
+
+                    if ($existing)
+                    {
+                        // A placeholder byline must never replace a recorded real
+                        // one; it only fills rows that have no better attribution.
+                        $keepUsername = $this->isDeletedOwnerPlaceholder($username)
+                            && !$this->isDeletedOwnerPlaceholder($existing->username);
+                        if ((int) $existing->user_id !== $userId || ($existing->username !== $username && !$keepUsername))
+                        {
+                            $existing->user_id = $userId;
+                            if (!$keepUsername)
+                            {
+                                $existing->username = $username;
+                            }
+                            $existing->save();
+                        }
+
+                        $pendingUserIds[] = $userId;
+                        return;
+                    }
+
+                    $incidentContent = $this->em()->create('USIPS\NCMEC:IncidentContent');
+                    $incidentContent->incident_id = $this->incident->incident_id;
+                    $incidentContent->content_type = $contentType;
+                    $incidentContent->content_id = $contentId;
+                    $incidentContent->user_id = $userId;
+                    $incidentContent->username = $username;
+                    $incidentContent->save();
+                    $pendingUserIds[] = $userId;
+                });
             }
-            catch (\Throwable $e)
+            // Only validation (PrintableException) failures are isolated per item; any other
+            // error may leave the transaction unusable, so it aborts the whole batch to keep evidence consistent.
+            catch (\XF\PrintableException $e)
             {
                 $failures[] = ($contentData['content_type'] ?? '?') . ' #' . (int) ($contentData['content_id'] ?? 0);
                 \XF::logException($e, false, 'NCMEC incident content association failed for '
@@ -618,6 +728,14 @@ class Creator extends AbstractService
      * Associate content while cascading any attachment and uploader relationships in one pass.
      */
     public function associateContentCascade(array $contentItems): void
+    {
+        $this->withIncidentAssociationTransaction(function () use ($contentItems)
+        {
+            $this->associateContentCascadeUnlocked($contentItems);
+        });
+    }
+
+    private function associateContentCascadeUnlocked(array $contentItems): void
     {
         $normalized = $this->normalizeContentItems($contentItems);
         if (!$normalized)
@@ -741,6 +859,14 @@ class Creator extends AbstractService
     }
 
     public function disassociateContent($contentPairs)
+    {
+        return $this->withIncidentAssociationTransaction(function () use ($contentPairs)
+        {
+            return $this->disassociateContentUnlocked($contentPairs);
+        });
+    }
+
+    private function disassociateContentUnlocked($contentPairs)
     {
         if (!$contentPairs)
         {
@@ -1089,7 +1215,8 @@ class Creator extends AbstractService
     {
         if ($failures)
         {
-            throw new \RuntimeException(
+            throw new IncidentAssociationBatchFailure(
+                (int)$this->incident->incident_id,
                 'NCMEC incident ' . $this->incident->incident_id . ' association failed for: '
                 . implode(', ', $failures)
             );

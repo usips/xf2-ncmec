@@ -62,7 +62,8 @@
   <phrase title="usips_ncmec_cannot_delete_preservation_required" version_id="0" version_string="1.0.0"><![CDATA[Preservation of this entity is required persuant to 18 U.S.C. § 2258A(h)(1) and 18 U.S. Code § 2703.]]></phrase>
   <phrase title="usips_ncmec_cannot_edit_finished_report" version_id="0" version_string="1.0.0"><![CDATA[You cannot edit a submitted report.]]></phrase>
   <phrase title="usips_ncmec_case" version_id="0" version_string="1.0.0"><![CDATA[Case]]></phrase>
-  <phrase title="usips_ncmec_case_created_on_x" version_id="0" version_string="1.0.0"><![CDATA[Case created on {datetime}]]></phrase>
+  <phrase title="usips_ncmec_case_closed_to_changes" version_id="1030600" version_string="1.3.6"><![CDATA[This case has started finalization or submission, so evidence and membership changes are closed.]]></phrase>
+  <phrase title="usips_ncmec_case_created_on_x"version_id="0" version_string="1.0.0"><![CDATA[Case created on {datetime}]]></phrase>
   <phrase title="usips_ncmec_case_delete_warning_incidents_unassigned" version_id="0" version_string="1.0.0"><![CDATA[Incidents assigned to this case will be unassigned but will not be deleted.]]></phrase>
   <phrase title="usips_ncmec_case_details" version_id="0" version_string="1.0.0"><![CDATA[Case details]]></phrase>
   <phrase title="usips_ncmec_case_finalized" version_id="0" version_string="1.0.0"><![CDATA[Finalized]]></phrase>

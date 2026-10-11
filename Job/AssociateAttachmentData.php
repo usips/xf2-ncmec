@@ -56,10 +56,11 @@ class AssociateAttachmentData extends AbstractJob
             }
         } catch (\Throwable $e) {
             // A partially recorded batch must surface as a failed job, never a
-            // silent completion; the failed-job record keeps the data for retry.
+            // silent completion. Keep the failed-job diagnostic generic because
+            // XF persists its Exception text outside the request log redactor.
             \XF::logException($e, false, 'NCMEC AssociateAttachmentData job failed: ');
             return JobResult::newFailed($this->jobId, $this->data,
-                $e instanceof \Exception ? $e : new \RuntimeException($e->getMessage(), (int) $e->getCode(), $e));
+                new \RuntimeException('NCMEC attachment association failed. Retry after review.'));
         }
 
         return $this->complete();
