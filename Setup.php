@@ -183,39 +183,47 @@ class Setup extends AbstractSetup
         $this->createRecoveryLogTable();
 
         // Add denormalized column to track incident relationships
-        $this->schemaManager()->alterTable('xf_attachment_data', function(\XF\Db\Schema\Alter $table)
+        if (!$this->schemaManager()->columnExists('xf_attachment_data', 'usips_ncmec_incident_count'))
         {
-            $table->addColumn('usips_ncmec_incident_count', 'int')->setDefault(0);
-        });
+            $this->schemaManager()->alterTable('xf_attachment_data', function(\XF\Db\Schema\Alter $table)
+            {
+                $table->addColumn('usips_ncmec_incident_count', 'int')->setDefault(0);
+            });
+        }
 
         $this->createUserField();
     }
 
     protected function createUserField()
     {
-        $userField = \XF::em()->create('XF:UserField');
-        $userField->bulkSet([
-            'field_id' => 'usips_ncmec_in_incident',
-            'field_type' => 'radio',
-            'field_choices' => ['0' => 'No', '1' => 'Yes'],
-            'match_type' => 'none',
-            'max_length' => 0,
-            'required' => 0,
-            'user_editable' => 'never',
-            'moderator_editable' => 0,
-            'viewable_profile' => 0,
-            'viewable_message' => 0,
-            'show_registration' => 0,
-        ]);
-        $userField->save();
+        $em = \XF::em();
+        $userField = $em->find('XF:UserField', 'usips_ncmec_in_incident');
+        if (!$userField)
+        {
+            $userField = $em->create('XF:UserField');
+            $userField->bulkSet([
+                'field_id' => 'usips_ncmec_in_incident',
+                'field_type' => 'radio',
+                'field_choices' => ['0' => 'No', '1' => 'Yes'],
+                'match_type' => 'none',
+                'max_length' => 0,
+                'required' => 0,
+                'user_editable' => 'never',
+                'moderator_editable' => 0,
+                'viewable_profile' => 0,
+                'viewable_message' => 0,
+                'show_registration' => 0,
+            ]);
+            $userField->save();
 
-        $title = $userField->getMasterPhrase(true);
-        $title->phrase_text = 'In NCMEC Incident';
-        $title->save();
+            $title = $userField->getMasterPhrase(true);
+            $title->phrase_text = 'In NCMEC Incident';
+            $title->save();
 
-        $description = $userField->getMasterPhrase(false);
-        $description->phrase_text = 'User is currently involved in an active NCMEC incident report.';
-        $description->save();
+            $description = $userField->getMasterPhrase(false);
+            $description->phrase_text = 'User is currently involved in an active NCMEC incident report.';
+            $description->save();
+        }
 
         // Create UserFieldValue records for all existing users, defaulting to FALSE (not in incident)
         $this->db()->query("
@@ -227,14 +235,21 @@ class Setup extends AbstractSetup
             )
         ");
 
-        // Update the custom_fields JSON cache for all users to include the new field
-        // Use JSON_MERGE_PATCH which is more forgiving with data types
+        // Fill only missing profile-cache values from the saved field values. This makes a
+        // resumed install safe without resetting an administrator's existing per-user state.
         $this->db()->query("
-            UPDATE xf_user_profile
-            SET custom_fields = JSON_MERGE_PATCH(
-                COALESCE(NULLIF(CAST(custom_fields AS CHAR CHARACTER SET utf8mb4), ''), '{}'), 
-                '{\"usips_ncmec_in_incident\":\"0\"}'
+            UPDATE xf_user_profile AS profile
+            LEFT JOIN xf_user_field_value AS field_value
+                ON field_value.user_id = profile.user_id
+                AND field_value.field_id = 'usips_ncmec_in_incident'
+            SET profile.custom_fields = JSON_MERGE_PATCH(
+                COALESCE(NULLIF(CAST(profile.custom_fields AS CHAR CHARACTER SET utf8mb4), ''), '{}'),
+                JSON_OBJECT('usips_ncmec_in_incident', COALESCE(field_value.field_value, '0'))
             )
+            WHERE JSON_EXTRACT(
+                COALESCE(NULLIF(CAST(profile.custom_fields AS CHAR CHARACTER SET utf8mb4), ''), '{}'),
+                '$.usips_ncmec_in_incident'
+            ) IS NULL
         ");
 
         \XF::repository('XF:UserField')->rebuildFieldCache();
@@ -260,33 +275,52 @@ class Setup extends AbstractSetup
             )
         ");
 
-        // Add emergency_report column + index to xf_report (needed for NCMEC emergency profiling)
-        if (!$this->schemaManager()->columnExists('xf_report', 'emergency_report'))
+        $this->ensureEmergencyReportColumnAndIndex();
+    }
+
+    public function upgrade1010200Step1()
+    {
+        // Add or resume the emergency index independently from the column state.
+        $this->ensureEmergencyReportColumnAndIndex();
+    }
+
+    private function ensureEmergencyReportColumnAndIndex(): void
+    {
+        $schema = $this->schemaManager();
+        $columnExists = $schema->columnExists('xf_report', 'emergency_report');
+        $indexName = 'emergency_user_report';
+        $expectedColumns = ['emergency_report', 'content_type', 'content_id', 'report_state'];
+        $indexRows = $this->db()->fetchAll('SHOW INDEX FROM xf_report WHERE Key_name = ?', [$indexName]);
+        $indexColumns = [];
+        foreach ($indexRows as $row)
         {
-            $this->schemaManager()->alterTable('xf_report', function(Alter $table)
+            $indexColumns[(int)$row['Seq_in_index']] = (string)$row['Column_name'];
+        }
+        ksort($indexColumns);
+        if ($indexColumns && array_values($indexColumns) !== $expectedColumns)
+        {
+            throw new \LogicException('The existing NCMEC emergency report index has an unexpected definition.');
+        }
+        $indexExists = (bool)$indexColumns;
+        if ($columnExists && $indexExists)
+        {
+            return;
+        }
+
+        $schema->alterTable('xf_report', function(Alter $table) use ($columnExists, $indexExists, $indexName, $expectedColumns)
+        {
+            if (!$columnExists)
             {
                 $table->addColumn('emergency_report', 'tinyint')
                     ->unsigned()
                     ->setDefault(0)
                     ->after('report_state');
-                $table->addKey('emergency_user_report', ['emergency_report', 'content_type', 'content_id', 'report_state']);
-            });
-        }
-    }
-
-    public function upgrade1010200Step1()
-    {
-        // Add emergency_report column to XenForo's xf_report table
-        $sm = $this->schemaManager();
-
-        if (!$sm->columnExists('xf_report', 'emergency_report'))
-        {
-            $sm->alterTable('xf_report', function(Alter $table)
+            }
+            if (!$indexExists)
             {
-                $table->addColumn('emergency_report', 'tinyint')->unsigned()->setDefault(0)->after('report_state');
-                $table->addKey('emergency_user_report', ['emergency_report', 'content_type', 'content_id', 'report_state']);
-            });
-        }
+                $table->addKey($expectedColumns, $indexName);
+            }
+        });
     }
 
     public function upgrade1010201Step1()
